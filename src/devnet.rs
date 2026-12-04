@@ -177,6 +177,7 @@ impl Devnet {
     /// shared devnet keeps what it runs with, and a chain keeps its LEZ tag and dev mode. True
     /// when a chain exists.
     pub fn check_chain_for_project(&self) -> Result<bool> {
+        self.require_current_line()?;
         let wanted = self.with_project_settings(&UpOptions::default(), self.runtime.running())?;
         let has_chain = self.home.has_chain();
         if has_chain {
@@ -295,8 +296,24 @@ impl Devnet {
     }
 
     fn require_running(&self) -> Result<()> {
+        self.require_current_line()?;
         if !self.runtime.running() {
             bail!("the devnet is not running: run `logos-devnet up`");
+        }
+        Ok(())
+    }
+
+    /// Refuses a home whose chain ran an older LEZ line: its wallets can't pay or be paid on
+    /// this release's, so only `reset` moves it on.
+    fn require_current_line(&self) -> Result<()> {
+        if let Some(line) = self.home.old_line(&self.settings.lez) {
+            let name = line.name;
+            bail!(
+                "this home runs LEZ {name}. `logos-devnet reset` starts it on LEZ {DEFAULT_LEZ}, \
+                 with its {name} wallets, account groups and sessions moved aside, to \
+                 wallet-{name}/, accounts-{name}/ and sessions-{name}/. {}",
+                line.release
+            );
         }
         Ok(())
     }
@@ -329,15 +346,9 @@ impl Devnet {
         let running = self.runtime.running();
         let mut settings = opts.apply(self.with_project_settings(opts, running && !wipe)?);
         let old_line = self.home.old_line(&self.settings.lez);
-        if let Some(line) = old_line {
+        if old_line.is_some() {
             if !wipe {
-                let name = line.name;
-                bail!(
-                    "this home runs LEZ {name}. `logos-devnet reset` starts it on LEZ \
-                     {DEFAULT_LEZ}, with its {name} wallets, account groups and sessions moved \
-                     aside, to wallet-{name}/, accounts-{name}/ and sessions-{name}/. {}",
-                    line.release
-                );
+                self.require_current_line()?;
             }
             if asked.is_none() {
                 settings.lez = DEFAULT_LEZ.into();
@@ -1200,6 +1211,7 @@ impl Devnet {
     /// each funded with `amount`, now when the devnet runs, else when it starts.
     pub fn accounts_new(&self, name: &str, count: usize, amount: u64) -> Result<GroupSummary> {
         groups::check_spec(count, amount)?;
+        self.require_current_line()?;
         self.runtime.prepare(false)?;
         self.make_group(name, count, amount)?;
         if self.runtime.running() {
@@ -2902,6 +2914,16 @@ mod tests {
                     .to_string();
                 assert!(err.contains("reset") && err.contains(release), "{err}");
             }
+            // The other commands that touch the chain or its wallets say the same.
+            let devnet = Devnet::open(home.clone(), None).unwrap();
+            for err in [
+                devnet.accounts_new("users", 1, 5).map(drop).unwrap_err(),
+                devnet.check_chain_for_project().map(drop).unwrap_err(),
+            ] {
+                let err = err.to_string();
+                assert!(err.contains("reset") && err.contains(release), "{err}");
+            }
+            assert!(!home.groups_dir().exists(), "no group made");
             assert_eq!(home.load_settings().unwrap(), settings, "nothing changed");
         }
     }
