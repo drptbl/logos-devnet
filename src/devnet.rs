@@ -2643,6 +2643,29 @@ mod tests {
     }
 
     #[test]
+    fn knows_the_key_of_a_sessions_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let devnet = devnet_in(&dir.path().join("home"));
+        let wallet = devnet.home.sessions_dir().join("alice").join("wallet");
+        std::fs::create_dir_all(&wallet).unwrap();
+        // As the v0.4.1 wallet in lez_core 0.8.0 writes it, with LEZ's first test secret.
+        std::fs::write(
+            wallet.join(crate::wallet_storage::STORAGE_FILE),
+            r#"{"key_chain":{"accounts":[{"Public":{"account_id":"7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain","chain_index":[],"data":{"secret":"10a26a9aec7d34b82364eeae45c5294dbb0a764b000b94eeb9b58511dc487c4d"}}}]},"last_synced_block":0}"#,
+        )
+        .unwrap();
+        let id = |id| PublicId::parse(id).unwrap();
+        assert_eq!(
+            devnet
+                .known_key(&id("7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain"))
+                .unwrap()
+                .as_deref(),
+            Some("00f00d1e62fa5278307fbde46d84a022f571caff20c157b2831884cc3cc2ae4c29")
+        );
+        assert_eq!(devnet.known_key(&id(ID)).unwrap(), None);
+    }
+
+    #[test]
     fn funds_by_key_only_the_account_the_key_names() {
         let dir = tempfile::tempdir().unwrap();
         let devnet = devnet_in(&dir.path().join("home"));
