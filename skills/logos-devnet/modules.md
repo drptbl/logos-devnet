@@ -1,7 +1,5 @@
 # Messaging, discovery and storage through logosctl
 
-> These calls run in sessions, which wait for a `lez_core` built for LEZ v0.4: they describe sessions on logos-devnet v0.9.4 with LEZ v0.3, and will be updated when one ships.
-
 What `delivery_module`, `libp2p_module` and `storage_module` expect when a session calls them. `source <(logos-devnet session env <name>)` points `logosctl` at a session's daemon; `logos-devnet exec --session <name> -- <command>` does the same for one command.
 
 - Calls answer `{"success": ..., "value": ..., "error": ...}` in the reply's `result`: `logosctl --json call <module> <method> <args> | tail -1 | jq .result`. A call can succeed at the logosctl level and still carry `success: false`.
@@ -13,7 +11,7 @@ What `delivery_module`, `libp2p_module` and `storage_module` expect when a sessi
 With `[messaging]`, `up` gives a session that loads `delivery_module` (directly, or through `chat_module`) a node on the hub, started and connected. Don't create another.
 
 - `getConnectionStatus` answers `PartiallyConnected` with the hub as the only peer: that's enough to send.
-- `subscribe str:<topic>` listens on a content topic, e.g. `/my-app/1/chat/proto`.
+- `subscribe str:<topic>` listens on a content topic, e.g. `/my-app/1/chat/proto`. Wait about 2 s before sending on it: with `delivery_module` 0.4.0, a message sent at once was lost.
 - `send str:<topic> str:<payload>` sends.
 - A received message is a `messageReceived` event: `.data.arg1` is the topic, `.data.arg2._bytes` the payload in base64 (`jq -r '.data.arg2._bytes | @base64d'`), and `.data.arg3` is `live`, or `history` when the node caught up from the hub's store.
 

@@ -3,7 +3,7 @@
 # A standalone LEZ sequencer and the LEZ wallet, built from an upstream tag. Built from stdin, so
 # it needs no build context:
 #
-#   docker build --build-arg LEZ_TAG=v0.4.0-rc3 -t ghcr.io/drptbl/logos-devnet-sequencer:v0.4.0-rc3 - < docker/Dockerfile
+#   docker build --build-arg LEZ_TAG=v0.4.1 -t ghcr.io/drptbl/logos-devnet-sequencer:v0.4.1 - < docker/Dockerfile
 #
 # `standalone` replaces Bedrock with an in-process mock, and `prove` runs guests in-process, so
 # the image needs neither a Bedrock node nor r0vm. The sequencer links the wallet, whose prover
