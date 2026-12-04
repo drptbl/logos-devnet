@@ -142,7 +142,7 @@ impl Group {
         write_json(&self.manifest(), &serde_json::to_value(info)?)
     }
 
-    /// `info` with `accounts` (each id with its public key) appended, numbered after the
+    /// `info` with `accounts` (each id with its initial key) appended, numbered after the
     /// accounts it has.
     pub fn extended(mut info: GroupInfo, accounts: Vec<(PublicId, String)>) -> GroupInfo {
         let start = info.accounts.len();

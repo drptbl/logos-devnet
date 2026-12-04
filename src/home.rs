@@ -61,6 +61,7 @@ pub struct OldLine {
     pub release: &'static str,
 }
 
+/// LEZ v0.3, whose chains and wallets v0.4 can't use.
 pub const V0_3: OldLine = OldLine {
     name: "v0.3",
     release: "logos-devnet runs LEZ v0.4 since v0.10.0, and v0.9.4 is the last release that runs \
