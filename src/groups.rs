@@ -71,12 +71,12 @@ pub struct GroupAccount {
 
 impl GroupAccount {
     /// Its initial key, once checked to name this account: genesis and payments by key would
-    /// otherwise fund another.
+    /// otherwise fund another. A group made for an older LEZ has a key of another form.
     pub fn checked_key(&self) -> Result<&str> {
-        if PublicId::of_initial_key(&self.key)? != self.id {
+        if PublicId::of_initial_key(&self.key).ok().as_ref() != Some(&self.id) {
             anyhow::bail!(
-                "{} has an initial key in accounts.json that names another account: delete its \
-                 group, and `up` makes it again",
+                "{} has a key in accounts.json that isn't its initial key, e.g. one an older LEZ \
+                 made: delete its group, and `up` makes it again",
                 self.id.wallet_form()
             );
         }
@@ -193,7 +193,15 @@ mod tests {
             GroupInfo::default(),
             vec![(PublicId::parse(A).unwrap(), key)],
         );
-        assert!(wrong.accounts[0].checked_key().is_err());
+        let err = wrong.accounts[0].checked_key().unwrap_err();
+        assert!(err.to_string().contains("delete its group"), "{err}");
+        // A public key as logos-devnet 0.10.0 recorded it for LEZ v0.4.0-rc3.
+        let old = Group::extended(
+            GroupInfo::default(),
+            vec![(PublicId::parse(A).unwrap(), "ab".repeat(32))],
+        );
+        let err = old.accounts[0].checked_key().unwrap_err();
+        assert!(err.to_string().contains("delete its group"), "{err}");
     }
 
     #[test]
