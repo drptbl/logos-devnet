@@ -69,8 +69,8 @@ enum Command {
         /// Lepta to send.
         #[arg(default_value_t = u128::from(DEFAULT_FUND))]
         amount: u128,
-        /// The account's public key, in hex: LEZ v0.4 pays an account it has never seen only
-        /// by its key.
+        /// The account's initial key, in hex (`00…`, as `wallet account new public` prints it):
+        /// LEZ v0.4 pays an account it has never seen only by its initial key.
         #[arg(long)]
         key: Option<String>,
     },

@@ -25,9 +25,9 @@ use serde_json::Value;
 
 use crate::account::PublicId;
 
-/// The LEZ release the devnet runs unless asked for another v0.4 tag. Bump with LEZ's releases;
-/// the image workflow builds this tag when it changes.
-pub const DEFAULT_LEZ: &str = "v0.4.0-rc3";
+/// The LEZ release the devnet runs unless asked for another tag it takes (see `check_lez`).
+/// Bump with LEZ's releases; the image workflow builds this tag when it changes.
+pub const DEFAULT_LEZ: &str = "v0.4.1";
 const IMAGE_REPO: &str = "ghcr.io/drptbl/logos-devnet-sequencer";
 const DEFAULT_PORT: u16 = 3040;
 const DEFAULT_BLOCK_TIME: &str = "1s";
@@ -36,34 +36,67 @@ pub const DEFAULT_MAX_TXS_PER_BLOCK: u32 = 20;
 /// The sequencer's log filter (`RUST_LOG`): its own progress, without its actor framework's.
 pub const DEFAULT_LOG_FILTER: &str = "info,kameo=warn";
 
-/// A LEZ tag logos-devnet runs: one of the v0.4 line, e.g. `v0.4.0-rc3`.
+/// A LEZ tag logos-devnet runs: v0.4.1 or a later v0.4 tag, e.g. `v0.4.2-rc1`. Tags of an
+/// older line are refused with where that line lives on.
 pub fn check_lez(tag: &str) -> Result<()> {
-    if is_v0_3(tag) {
-        anyhow::bail!("{tag} is a LEZ v0.3 tag. {V0_3_RELEASE}");
+    if let Some(line) = old_line(tag) {
+        anyhow::bail!("{tag} is a LEZ {} tag. {}", line.name, line.release);
     }
-    if !numbered(tag, "v0.4.") {
+    if patch(tag, "v0.4.").is_none() {
         anyhow::bail!(
-            "logos-devnet runs LEZ v0.4 tags, and {tag} isn't one: use `--lez {DEFAULT_LEZ}`"
+            "logos-devnet runs LEZ v0.4.1 and later v0.4 tags, and {tag} isn't one: use \
+             `--lez {DEFAULT_LEZ}`"
         );
     }
     Ok(())
 }
 
-/// Where LEZ v0.3 lives on.
-pub const V0_3_RELEASE: &str = "logos-devnet runs LEZ v0.4 since v0.10.0, and v0.9.4 is the last \
-     release that runs v0.3: `cargo install --locked logos-devnet --version 0.9.4`, or \
-     https://github.com/drptbl/logos-devnet/releases/tag/v0.9.4";
-
-/// Whether `tag` is a LEZ v0.3 tag, which homes from before v0.10.0 ran.
-pub fn is_v0_3(tag: &str) -> bool {
-    numbered(tag, "v0.3.")
+/// A LEZ line whose chains, wallets and account groups this release can't use. A home that ran
+/// one moves its wallets aside on `reset` (see `Home::move_aside`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OldLine {
+    /// The suffix its moved directories get, e.g. `wallet-v0.3/`.
+    pub name: &'static str,
+    /// The logos-devnet release that runs it.
+    pub release: &'static str,
 }
 
-/// Whether `tag` is `prefix` and a patch number, with any suffix, e.g. `v0.4.` and `0-rc3`.
-fn numbered(tag: &str, prefix: &str) -> bool {
-    tag.strip_prefix(prefix)
-        .and_then(|patch| patch.split(['-', '.']).next())
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+/// LEZ v0.3, whose chains and wallets v0.4 can't use.
+pub const V0_3: OldLine = OldLine {
+    name: "v0.3",
+    release: "logos-devnet runs LEZ v0.4 since v0.10.0, and v0.9.4 is the last release that runs \
+              v0.3: `cargo install --locked logos-devnet --version 0.9.4`, or \
+              https://github.com/drptbl/logos-devnet/releases/tag/v0.9.4",
+};
+
+/// v0.4.0 and its release candidates: v0.4.1 changed how accounts are keyed and binds
+/// signatures to a zone, and lez_core 0.8.0 needs it.
+pub const V0_4_0: OldLine = OldLine {
+    name: "v0.4.0",
+    release: "logos-devnet runs LEZ v0.4.1 and later since v0.11.0, and v0.10.0 is the last \
+              release that runs v0.4.0-rc3: `cargo install --locked logos-devnet --version \
+              0.10.0`, or https://github.com/drptbl/logos-devnet/releases/tag/v0.10.0",
+};
+
+/// The old line `tag` belongs to, if any.
+pub fn old_line(tag: &str) -> Option<OldLine> {
+    if patch(tag, "v0.3.").is_some() {
+        Some(V0_3)
+    } else if patch(tag, "v0.4.") == Some(0) {
+        Some(V0_4_0)
+    } else {
+        None
+    }
+}
+
+/// The patch number of `tag`, when it is `prefix` and a patch number with any suffix, e.g.
+/// `v0.4.` and `1-rc3`.
+fn patch(tag: &str, prefix: &str) -> Option<u64> {
+    let patch = tag.strip_prefix(prefix)?.split(['-', '.']).next()?;
+    if patch.is_empty() || !patch.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    patch.parse().ok()
 }
 
 /// A log filter the sequencer takes: `RUST_LOG` syntax, e.g. `debug` or
@@ -275,26 +308,32 @@ impl Home {
         self.root.join("sessions")
     }
 
-    /// Whether the chain here ran LEZ v0.3: its own record says so, or it has none and either
-    /// the settings (`settings_lez`) say so or it was never set up the way v0.4 chains are.
-    pub fn runs_v0_3(&self, settings_lez: &str) -> bool {
+    /// The old LEZ line the chain here ran, if any: its own record says, or with none, the
+    /// settings (`settings_lez`) do, or it is v0.3 when it was never set up the way v0.4 chains
+    /// are.
+    pub fn old_line(&self, settings_lez: &str) -> Option<OldLine> {
         match self.chain_lez() {
-            Some(tag) => is_v0_3(&tag),
-            None => is_v0_3(settings_lez) || (self.has_chain() && !self.chain_set_up()),
+            Some(tag) => old_line(&tag),
+            None if self.has_chain() && !self.chain_set_up() => Some(V0_3),
+            None => old_line(settings_lez),
         }
     }
 
-    /// Moves a LEZ v0.3 home's wallets aside, to `<dir>-v0.3/`, so a v0.4 chain starts its own:
-    /// a v0.4 wallet can't read v0.3 storage. Nothing is deleted or overwritten, and a home moved
-    /// once isn't moved again, so a `reset` that fails later can run again. Returns the
-    /// directories moved.
-    pub fn move_v0_3_aside(&self) -> Result<Vec<String>> {
-        let done = self.root.join("moved-v0.3");
+    /// Moves the wallets, account groups and sessions of a home that ran `line` aside, to
+    /// `<dir>-<line>/`, so a new chain starts its own: this release's wallet can't read theirs.
+    /// Nothing is deleted or overwritten, and a home moved once for a line isn't moved again,
+    /// so a `reset` that fails later can run again. Returns the directories moved.
+    pub fn move_aside(&self, line: OldLine) -> Result<Vec<String>> {
+        let done = self.root.join(format!("moved-{}", line.name));
         if done.exists() {
             return Ok(Vec::new());
         }
-        let dirs = ["wallet", "accounts", "sessions"]
-            .map(|dir| (self.root.join(dir), self.root.join(format!("{dir}-v0.3"))));
+        let dirs = ["wallet", "accounts", "sessions"].map(|dir| {
+            (
+                self.root.join(dir),
+                self.root.join(format!("{dir}-{}", line.name)),
+            )
+        });
         for (from, to) in &dirs {
             if from.exists() && to.exists() {
                 anyhow::bail!(
@@ -448,15 +487,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runs_lez_v0_4_tags_and_points_v0_3_at_its_last_release() {
-        for tag in ["v0.4.0-rc3", "v0.4.0", "v0.4.12"] {
+    fn runs_lez_v0_4_1_and_later_and_points_older_lines_at_their_last_release() {
+        for tag in ["v0.4.1", "v0.4.2-rc1", "v0.4.12"] {
             assert!(check_lez(tag).is_ok(), "{tag}");
         }
         for tag in ["v0.3.1", "v0.3.2-rc1"] {
             let err = check_lez(tag).unwrap_err().to_string();
             assert!(err.contains("v0.9.4"), "{err}");
         }
-        for tag in ["v0.5.0", "v0.4", "v0.4.", "v0.4.x", "0.4.0", "main"] {
+        for tag in ["v0.4.0-rc3", "v0.4.0", "v0.4.0-rc6"] {
+            let err = check_lez(tag).unwrap_err().to_string();
+            assert!(err.contains("0.10.0"), "{err}");
+        }
+        for tag in ["v0.5.0", "v0.4", "v0.4.", "v0.4.x", "0.4.1", "main"] {
             assert!(check_lez(tag).is_err(), "{tag}");
         }
         assert!(check_lez(DEFAULT_LEZ).is_ok());
@@ -475,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn moves_a_v0_3_homes_wallets_aside_once() {
+    fn moves_an_old_homes_wallets_aside_once() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::locate(Some(dir.path().to_path_buf())).unwrap();
         for d in ["wallet", "accounts", "sessions"] {
@@ -483,43 +526,62 @@ mod tests {
             std::fs::write(home.root().join(d).join("data"), "v0.3").unwrap();
         }
         assert_eq!(
-            home.move_v0_3_aside().unwrap(),
+            home.move_aside(V0_3).unwrap(),
             ["wallet-v0.3", "accounts-v0.3", "sessions-v0.3"]
         );
         let kept = home.root().join("accounts-v0.3/data");
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "v0.3");
-        // A `reset` that failed after the move runs again: v0.4's own groups stay where they are.
+        // A `reset` that failed after the move runs again: the new groups stay where they are.
         std::fs::create_dir_all(home.groups_dir()).unwrap();
-        assert!(home.move_v0_3_aside().unwrap().is_empty());
+        assert!(home.move_aside(V0_3).unwrap().is_empty());
         assert!(home.groups_dir().exists());
         assert_eq!(std::fs::read_to_string(kept).unwrap(), "v0.3");
+        // The same home on the next old line moves those aside too, beside the first.
+        std::fs::write(home.groups_dir().join("data"), "rc3").unwrap();
+        assert_eq!(home.move_aside(V0_4_0).unwrap(), ["accounts-v0.4.0"]);
+        let rc3 = home.root().join("accounts-v0.4.0/data");
+        assert_eq!(std::fs::read_to_string(rc3).unwrap(), "rc3");
+        assert!(home.root().join("accounts-v0.3/data").exists());
     }
 
     #[test]
     fn refuses_to_move_over_an_earlier_move() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::locate(Some(dir.path().to_path_buf())).unwrap();
-        for d in ["wallet", "wallet-v0.3"] {
+        for d in ["wallet", "wallet-v0.4.0"] {
             std::fs::create_dir_all(home.root().join(d)).unwrap();
         }
-        let err = home.move_v0_3_aside().unwrap_err().to_string();
+        let err = home.move_aside(V0_4_0).unwrap_err().to_string();
         assert!(err.contains("both exist"), "{err}");
         assert!(home.wallet_dir().exists());
     }
 
     #[test]
-    fn tells_a_v0_3_chain_from_a_v0_4_one() {
+    fn tells_which_old_line_a_chain_ran() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::locate(Some(dir.path().to_path_buf())).unwrap();
-        assert!(!home.runs_v0_3(DEFAULT_LEZ));
-        assert!(home.runs_v0_3("v0.3.1"), "the settings say so");
-        // A chain with neither a record nor v0.4's setup, its settings lost.
+        assert_eq!(home.old_line(DEFAULT_LEZ), None);
+        assert_eq!(home.old_line("v0.3.1"), Some(V0_3), "the settings say so");
+        assert_eq!(
+            home.old_line("v0.4.0-rc3"),
+            Some(V0_4_0),
+            "the settings say so"
+        );
+        // A chain with neither a record nor v0.4's setup, its settings lost: v0.3.
         std::fs::create_dir_all(home.chain_dir().join("rocksdb-0101")).unwrap();
-        assert!(home.runs_v0_3(DEFAULT_LEZ));
+        assert_eq!(home.old_line(DEFAULT_LEZ), Some(V0_3));
         std::fs::write(home.chain_dir().join("bedrock_funding_public_key"), "f").unwrap();
-        assert!(!home.runs_v0_3(DEFAULT_LEZ));
+        assert_eq!(home.old_line(DEFAULT_LEZ), None);
+        home.record_chain_lez("v0.4.0-rc3").unwrap();
+        assert_eq!(
+            home.old_line(DEFAULT_LEZ),
+            Some(V0_4_0),
+            "its own record wins"
+        );
         home.record_chain_lez("v0.3.1").unwrap();
-        assert!(home.runs_v0_3(DEFAULT_LEZ), "its own record wins");
+        assert_eq!(home.old_line(DEFAULT_LEZ), Some(V0_3));
+        home.record_chain_lez(DEFAULT_LEZ).unwrap();
+        assert_eq!(home.old_line("v0.4.0-rc3"), None);
     }
 
     #[test]
@@ -672,7 +734,7 @@ mod tests {
     fn names_the_image_by_lez_tag() {
         assert_eq!(
             Settings::default().image(),
-            "ghcr.io/drptbl/logos-devnet-sequencer:v0.4.0-rc3"
+            "ghcr.io/drptbl/logos-devnet-sequencer:v0.4.1"
         );
         assert_eq!(Settings::default().sequencer_url(), "http://127.0.0.1:3040");
     }

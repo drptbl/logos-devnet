@@ -4,7 +4,7 @@ A local LEZ chain for Logos development. One command starts a sequencer on your 
 
 Keep the public testnet for final checks. Messages, service discovery and storage can stay local too: a project that asks for them gets a hub on `127.0.0.1` instead of the Logos fleets.
 
-It runs LEZ v0.4, currently `v0.4.0-rc3`. For LEZ v0.3, use [v0.9.4](https://github.com/drptbl/logos-devnet/releases/tag/v0.9.4), the last release that runs it: `cargo install --locked logos-devnet --version 0.9.4`. [Which version](#which-version) lists every release's LEZ. Sessions wait for a `lez_core` built for v0.4, see [Sessions](#sessions).
+It runs LEZ v0.4.1 and later v0.4 releases. For `v0.4.0-rc3`, use [v0.10.0](https://github.com/drptbl/logos-devnet/releases/tag/v0.10.0), and for LEZ v0.3 [v0.9.4](https://github.com/drptbl/logos-devnet/releases/tag/v0.9.4): `cargo install --locked logos-devnet --version 0.10.0`. [Which version](#which-version) lists every release's LEZ.
 
 ## Install
 
@@ -15,7 +15,7 @@ cargo install --locked logos-devnet
 Or take a binary from the [latest release](https://github.com/drptbl/logos-devnet/releases/latest), built for macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, static, so any distribution), and check it against its `.sha256`:
 
 ```bash
-v=v0.10.0 t=aarch64-apple-darwin
+v=v0.11.0 t=aarch64-apple-darwin
 curl -fsSL --remote-name-all https://github.com/drptbl/logos-devnet/releases/download/$v/logos-devnet-$v-$t.tar.gz{,.sha256}
 shasum -a 256 -c logos-devnet-$v-$t.tar.gz.sha256 \
   && tar -xzf logos-devnet-$v-$t.tar.gz \
@@ -32,10 +32,11 @@ Each logos-devnet release runs one LEZ line, and a new LEZ line gets a new minor
 
 | logos-devnet | LEZ | Default `--lez` |
 | --- | --- | --- |
-| 0.10.x | v0.4 | `v0.4.0-rc3` |
+| 0.11.x | v0.4.1 and later | `v0.4.1` |
+| [0.10.0](https://github.com/drptbl/logos-devnet/releases/tag/v0.10.0) | v0.4.0-rc3 | `v0.4.0-rc3` |
 | 0.1.0 to [0.9.4](https://github.com/drptbl/logos-devnet/releases/tag/v0.9.4) | v0.3 | `v0.3.1` |
 
-`logos-devnet --version` names the LEZ tag it runs, e.g. `logos-devnet 0.10.0 (LEZ v0.4.0-rc3)`, and each release's notes open with it.
+`logos-devnet --version` names the LEZ tag it runs, e.g. `logos-devnet 0.11.0 (LEZ v0.4.1)`, and each release's notes open with it.
 
 ## Use it
 
@@ -55,7 +56,7 @@ source ~/.logos-devnet/env                         # LOGOS_DEVNET_SEQUENCER, LOG
 | `reset` | Deletes the chain and starts a new one, every account group funded at genesis. Takes the same options as `up`. |
 | `status` | What runs, the chain head, the faucet, programs, account groups, sessions (and which stopped while the chain runs), the messaging hub and local storage. |
 | `doctor` | Checks the project file, Docker and the image (or git and cargo with `--native`), whether the chain takes the project's settings, the `[programs]` files, the port, the hub's ports, the faucet, the hub's nodes and sessions that stopped while the chain runs, `curl` for programs from a release and, when sessions or the hub need it, `logosctl`, and says how to fix what fails. |
-| `fund <account> [amount] [--key <hex>]` | Sends lepta from the faucet to a public account, 10B by default. An account that was never used is paid by its public key: `--key`, unless it's one of the devnet's own. |
+| `fund <account> [amount] [--key <hex>]` | Sends lepta from the faucet to a public account, 10B by default. An account that was never used is paid by its initial key: `--key 00…`, unless it's one of the devnet's own or a session's. |
 | `deploy <name> <bin> [--mutable]` | Deploys a program, from its `.bin` (what `cargo risczero build` makes, not the bare ELF), and adds `LOGOS_PROGRAM_<NAME>` and `LOGOS_PROGRAM_<NAME>_HEX` to the env file. Names are lower-case letters, digits and `-`. With `--mutable`, a new build updates it in place. |
 | `wallet-config <dir>` | Writes a `wallet_config.json` pointing at the devnet into a new wallet directory. |
 | `env` | Prints the env file. |
@@ -115,7 +116,7 @@ modules = ["chat_module"]   # or "chat_module@0.3.0" for that version
 
 A program can come from a release instead of a path: `up` downloads its `url` once, with `curl`, into `~/.logos-devnet/downloads`, which every home shares, and deploys it only if its SHA-256 is the `sha256` given (as `shasum -a 256` prints it).
 
-`up` deploys missing programs, makes and funds missing accounts and sessions, and changes nothing the second time (0.6 s). A `mutable` program whose binary changed is updated in place, with the same id. An immutable one keeps its old build, and `up` and `deploy` fail saying so, so tests don't run against it: `reset` deploys the new build. A module added to a session's `modules` is installed into it. Modules come from the catalog at its latest version, `lez_core` at `0.5.1`, unless the file names one: `chat_module@0.3.0`. A session keeps the versions it was made with, so `up` refuses another version for an existing one: `session rm` it, and `up` makes it again. A pin on what it installed unpinned is checked against the version its daemon reports, and recorded when it matches. `up` checks the whole file before it touches the devnet. A stopped sequencer replays its chain's history before it serves, which takes a while on a long chain (186k blocks took about 34 minutes): `up` waits as long as its log shows something new, up to 4 hours, and says so. A sequencer that only repeats lines it logged lately for 3 minutes, e.g. retrying an error, counts as stuck.
+`up` deploys missing programs, makes and funds missing accounts and sessions, and changes nothing the second time (0.6 s). A `mutable` program whose binary changed is updated in place, with the same id. An immutable one keeps its old build, and `up` and `deploy` fail saying so, so tests don't run against it: `reset` deploys the new build. A module added to a session's `modules` is installed into it. Modules come from the catalog at its latest version, `lez_core` at `0.8.0`, unless the file names one: `chat_module@0.3.0`. A session keeps the versions it was made with, so `up` refuses another version for an existing one: `session rm` it, and `up` makes it again. A pin on what it installed unpinned is checked against the version its daemon reports, and recorded when it matches. `up` checks the whole file before it touches the devnet. A stopped sequencer replays its chain's history before it serves, which takes a while on a long chain (186k blocks took about 34 minutes): `up` waits as long as its log shows something new, up to 4 hours, and says so. A sequencer that only repeats lines it logged lately for 3 minutes, e.g. retrying an error, counts as stuck.
 
 Projects share one devnet, `~/.logos-devnet` on port 3040, unless the file sets `home`, e.g. `home = ".logos-devnet"`, for a devnet of the project's own. Downloads stay shared. Give it `[devnet] port = 0` too: it takes a free port on the first `up` and keeps it, so it runs next to other devnets, and `logos-devnet env` shows it. With a fixed `port` in the file, `--port` applies for that run, and the next `up` goes back to the file's port. With `port = 0`, `--port` is remembered. On a shared devnet, a `[devnet]` section that disagrees with the running chain is refused rather than restarting the chain under the other projects: `down` and `up` apply it, or `reset` for `lez` and `dev_mode`, which only a new chain takes. A `reset` there funds every project's account groups again, and each project's next `up` deploys its programs on the new chain.
 
@@ -158,11 +159,9 @@ Program ids stay the same. `deploy my-program` always deploys from the dev walle
 
 Programs are immutable unless you ask, because undisclosed private calls only run against a program that was immutable from the start. A mutable one is for iterating: `up` after a rebuild takes about 10 s, against a `reset`. Each update writes new segment accounts, and the old ones stay. A program keeps its mutability on a chain, so a missing `--mutable` can't freeze it by accident: `reset` deploys it the other way.
 
-For a wallet, give it its own directory. `wallet-config` refuses a directory that already holds a wallet, because repointing a testnet wallet at the devnet mixes up its sync state. Then create the wallet the usual way, e.g. `logosctl call lez_core create_new str:<dir>/wallet_config.json str:<dir>/storage.json str:`, and fund its public account. After a `reset`, such a wallet still holds the old chain's sync position and private notes, and skips the new chain's blocks up to the old height: make a new one.
+For a wallet, give it its own directory. `wallet-config` refuses a directory that already holds a wallet, because repointing a testnet wallet at the devnet mixes up its sync state. Then create the wallet the usual way, e.g. `logosctl call lez_core create_new str:<dir>/wallet_config.json str:<dir>/storage.json str: true`, where `true` has it use the sequencer its config names, and fund its public account. After a `reset`, such a wallet still holds the old chain's sync position and private notes, and skips the new chain's blocks up to the old height: make a new one.
 
 ## Sessions
-
-> **Sessions wait for a `lez_core` built for LEZ v0.4.** The Logos catalog's newest, 0.5.1, is built for v0.3 and can't drive a v0.4 chain, so `up` refuses `[sessions]` and `session new` refuses to make one. This section, the [Messaging](#messaging) and [Storage](#storage) ones, and their examples describe how sessions work with [v0.9.4](https://github.com/drptbl/logos-devnet/releases/tag/v0.9.4) on LEZ v0.3. They'll be updated when a v0.4 `lez_core` ships.
 
 A session is a throwaway `logosctl` session wired to the devnet, for an app or an agent that talks to Logos through `logosctl`. You need `logosctl` on your `PATH`.
 
@@ -185,7 +184,7 @@ Each session runs its own daemon in `~/.logos-devnet/sessions/<name>`, with `lez
 
 Sessions follow the chain. `down` stops their daemons. `up` starts them again, loads their modules and opens their wallets, also after a `--port` change. `reset` funds each account again with what it was created with, and makes each wallet forget the old chain: its sync position and the state of its private accounts. Its keys and accounts stay. `session rm` deletes a session and its wallet.
 
-Sessions install `lez_core` 0.5.1, built on LEZ v0.3, even once the catalog has a newer one: that's what waits for a v0.4 build.
+Sessions install `lez_core` 0.8.0, the one built on LEZ v0.4.1, even once the catalog has a newer one.
 
 ## Messaging
 
@@ -228,7 +227,7 @@ Sessions need nothing passed in: logos-devnet configures their storage before it
 
 ## What runs
 
-LEZ's own `sequencer_service` runs, built with two features. `standalone` replaces Bedrock, the L1, with an in-process mock that accepts every block. `prove` runs programs in-process, so you don't need `r0vm`. The default is `v0.4.0-rc3`: v0.4.0 isn't tagged yet. `--lez` picks another v0.4 tag, and a chain only runs one tag: `reset --lez <tag>` to switch. A new chain is set up with `sequencer_service setup`, as LEZ's own local recipe does, then started from its home. Programs must be built for LEZ v0.4.
+LEZ's own `sequencer_service` runs, built with two features. `standalone` replaces Bedrock, the L1, with an in-process mock that accepts every block. `prove` runs programs in-process, so you don't need `r0vm`. The default is `v0.4.1`. `--lez` picks a later v0.4 tag, and a chain only runs one tag: `reset --lez <tag>` to switch. A new chain is set up with `sequencer_service setup`, as LEZ's own local recipe does, then started from its home. Programs must be built for LEZ v0.4.1: built-in program ids changed since rc3, and the sequencer refuses a program over 4 MiB or 8 segments.
 
 | | devnet | testnet |
 | --- | --- | --- |
@@ -240,15 +239,15 @@ LEZ's own `sequencer_service` runs, built with two features. `standalone` replac
 
 Fees are the testnet's: the wallet measures each call's gas and pays the base fee on it. The faucet makes that irrelevant.
 
-Genesis funds each account by its public key, which `accounts.json` records for every group account. Paying an account that was never used needs its public key too: `fund <account> --key <hex>`, with the key `wallet account new public` printed. The devnet's own accounts, its groups' and the dev wallet's, are paid by theirs. `upstream_accounts = true` under `[devnet]` also keeps LEZ's own genesis accounts funded, whose keys LEZ publishes for its examples and tools.
+Genesis funds each account by its initial key, which `accounts.json` records for every group account. Paying an account that was never used needs its initial key too: `fund <account> --key 00…`, with the key `wallet account new public` printed. The devnet's own accounts, its groups', the dev wallet's and the sessions', are paid by theirs. `upstream_accounts = true` under `[devnet]` also keeps the accounts LEZ's own genesis funds. LEZ's two test accounts, whose keys it publishes for its examples and tools, are funded on every chain either way.
 
 Private calls still prove on your machine, so they take as long as on the testnet: a shielded transfer from a session took 118 s on an Apple M-series laptop. Dev mode skips that.
 
-## Coming from LEZ v0.3
+## Coming from an older LEZ
 
-logos-devnet runs LEZ v0.4 since v0.10.0. [v0.9.4](https://github.com/drptbl/logos-devnet/releases/tag/v0.9.4) is the last release that runs v0.3, and a project file with `lez = "v0.3.1"` needs it.
+logos-devnet runs LEZ v0.4.1 and later since v0.11.0. [v0.10.0](https://github.com/drptbl/logos-devnet/releases/tag/v0.10.0) is the last release that runs `v0.4.0-rc3`, and [v0.9.4](https://github.com/drptbl/logos-devnet/releases/tag/v0.9.4) the last that runs v0.3: a project file with `lez = "v0.4.0-rc3"` or `lez = "v0.3.1"` needs one of them.
 
-A home that ran v0.3, `~/.logos-devnet` included, keeps its chain until you move it on: `up` stops and says so. `logos-devnet reset` then starts a v0.4 chain there, with the v0.3 dev wallet, account groups and sessions moved aside to `wallet-v0.3/`, `accounts-v0.3/` and `sessions-v0.3/`, untouched. A v0.4 wallet can't read v0.3 storage, so the new chain gets a new faucet and new program ids, and groups are made again.
+A home that ran an older line, `~/.logos-devnet` included, keeps its chain until you move it on: `up` stops and says so. `logos-devnet reset` then starts a v0.4.1 chain there, with the old dev wallet, account groups and sessions moved aside, untouched: to `wallet-v0.4.0/`, `accounts-v0.4.0/` and `sessions-v0.4.0/` from rc3, or `*-v0.3/` from v0.3. Accounts have new keys and ids since v0.4.1, so the new chain gets a new faucet and new program ids, and groups and sessions are made again.
 
 ## Dev mode
 
@@ -272,7 +271,7 @@ Everything is in `~/.logos-devnet` (or `LOGOS_DEVNET_HOME`):
 | `native/` | the native runtime's LEZ checkout, build, log and pid file |
 | `sessions/` | one directory per session: its `logosctl` home, its daemon's `HOME` with its storage, wallet and `session.json` |
 | `accounts/` | one directory per account group: its wallet and `accounts.json` |
-| `*-v0.3/` | a home's LEZ v0.3 dev wallet, groups and sessions, moved aside by the `reset` that took it to v0.4 |
+| `*-v0.4.0/`, `*-v0.3/` | a home's dev wallet, groups and sessions from an older LEZ, moved aside by the `reset` that took it to v0.4.1 |
 | `programs.json` | the binary hash each program was deployed from |
 | `downloads/` | program binaries the project file names by URL, by SHA-256, and in `packages/` the module packages every daemon installs from, downloaded once and checked against the catalog's SHA-256. Every home uses the one in `~/.logos-devnet`, so a project's own home or a worktree's doesn't download them again. One left in another home from before v0.9.0 can be deleted |
 | `messaging/` | the hub, for `[messaging]` and `[storage]`: its `logosctl` home, its daemon's `HOME`, message store, ports and node keys in `hub.json` |
@@ -304,7 +303,7 @@ With `--json`, a command prints one JSON document and nothing else on stdout. No
 The repo is a GitHub Action. On a Linux runner it installs `logos-devnet`, starts the devnet from your project file and exports the env into the job:
 
 ```yaml
-- uses: drptbl/logos-devnet@v0.10.0
+- uses: drptbl/logos-devnet@v0.11.0
   with:
     args: --max-txs-per-block 100     # optional, more options for up
 - run: cargo test                     # LOGOS_DEVNET_SEQUENCER, LOGOS_PROGRAM_*, LOGOS_DEVNET_ACCOUNTS_*, RISC0_DEV_MODE are set
@@ -319,7 +318,7 @@ Inputs: `version` (default: the release tag you use the action at, or, pinned to
 `ghcr.io/drptbl/logos-devnet-sequencer:<lez tag>` holds the sequencer and the LEZ `wallet` for `linux/amd64` and `linux/arm64`. `up` pulls it, and builds it locally from [`docker/Dockerfile`](docker/Dockerfile) when no image is published for your tag. To build it yourself:
 
 ```bash
-docker build --build-arg LEZ_TAG=v0.4.0-rc3 -t ghcr.io/drptbl/logos-devnet-sequencer:v0.4.0-rc3 - < docker/Dockerfile
+docker build --build-arg LEZ_TAG=v0.4.1 -t ghcr.io/drptbl/logos-devnet-sequencer:v0.4.1 - < docker/Dockerfile
 ```
 
 ## License

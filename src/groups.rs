@@ -65,18 +65,18 @@ pub struct GroupAccount {
     pub id: PublicId,
     /// Hex, the form `lez_core` takes.
     pub hex: String,
-    /// Its public key, in hex: what genesis funds, and `send --to-pk` pays.
+    /// Its initial key, in hex: what genesis funds, and `send --to-initial-key` pays.
     pub key: String,
 }
 
 impl GroupAccount {
-    /// Its public key, once checked to name this account: genesis and payments by key would
-    /// otherwise fund another.
+    /// Its initial key, once checked to name this account: genesis and payments by key would
+    /// otherwise fund another. A group made for an older LEZ has a key of another form.
     pub fn checked_key(&self) -> Result<&str> {
-        if PublicId::of_key(&self.key)? != self.id {
+        if PublicId::of_initial_key(&self.key).ok().as_ref() != Some(&self.id) {
             anyhow::bail!(
-                "{} has a public key in accounts.json that names another account: delete its \
-                 group, and `up` makes it again",
+                "{} has a key in accounts.json that isn't its initial key, e.g. one an older LEZ \
+                 made: delete its group, and `up` makes it again",
                 self.id.wallet_form()
             );
         }
@@ -142,7 +142,7 @@ impl Group {
         write_json(&self.manifest(), &serde_json::to_value(info)?)
     }
 
-    /// `info` with `accounts` (each id with its public key) appended, numbered after the
+    /// `info` with `accounts` (each id with its initial key) appended, numbered after the
     /// accounts it has.
     pub fn extended(mut info: GroupInfo, accounts: Vec<(PublicId, String)>) -> GroupInfo {
         let start = info.accounts.len();
@@ -185,15 +185,23 @@ mod tests {
     #[test]
     fn trusts_a_recorded_key_only_when_it_names_its_account() {
         let secret = "01".repeat(32);
-        let key = crate::account::public_key_of(&secret).unwrap();
-        let id = PublicId::of_key(&key).unwrap();
+        let key = crate::account::initial_key_of(&secret).unwrap();
+        let id = PublicId::of_initial_key(&key).unwrap();
         let info = Group::extended(GroupInfo::default(), vec![(id, key.clone())]);
         assert_eq!(info.accounts[0].checked_key().unwrap(), key);
         let wrong = Group::extended(
             GroupInfo::default(),
             vec![(PublicId::parse(A).unwrap(), key)],
         );
-        assert!(wrong.accounts[0].checked_key().is_err());
+        let err = wrong.accounts[0].checked_key().unwrap_err();
+        assert!(err.to_string().contains("delete its group"), "{err}");
+        // A public key as logos-devnet 0.10.0 recorded it for LEZ v0.4.0-rc3.
+        let old = Group::extended(
+            GroupInfo::default(),
+            vec![(PublicId::parse(A).unwrap(), "ab".repeat(32))],
+        );
+        let err = old.accounts[0].checked_key().unwrap_err();
+        assert!(err.to_string().contains("delete its group"), "{err}");
     }
 
     #[test]

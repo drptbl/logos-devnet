@@ -17,14 +17,14 @@ pub struct ChainOptions<'a> {
     pub max_txs_per_block: u32,
     /// More accounts to fund at genesis.
     pub genesis_accounts: &'a [Funded],
-    /// Keep upstream's own genesis accounts, whose keys are published, funded too: tools such
-    /// as LEZ's examples fund themselves from them.
+    /// Keep upstream's own genesis accounts in its config funded too. LEZ's test accounts,
+    /// which its examples import, are funded on every chain anyway, outside the config.
     pub keep_upstream_accounts: bool,
 }
 
-/// An account funded at genesis, which names it by its public key.
+/// An account funded at genesis, which names it by its initial key.
 pub struct Funded {
-    /// Its public key, as 64 hex digits.
+    /// Its initial key, as 66 hex digits (see `account::initial_key_of`).
     pub key: String,
     /// Lepta.
     pub balance: u64,
@@ -45,7 +45,7 @@ pub fn check_max_txs_per_block(max: u32) -> Result<()> {
 }
 
 /// Returns upstream's config with `opts` applied. Unless the options keep them, the faucet and
-/// the given accounts are the only ones funded: upstream's supply accounts have published keys.
+/// the given accounts are the only ones its genesis funds.
 pub fn patch(mut upstream: Value, opts: &ChainOptions) -> Result<Value> {
     let config = upstream
         .as_object_mut()
@@ -120,7 +120,7 @@ pub fn block_time_secs(text: &str) -> Result<f64> {
 mod tests {
     use super::*;
 
-    /// LEZ v0.4.0-rc3's `networks/local.json`, cut down.
+    /// LEZ v0.4.1's `networks/local.json`, cut down.
     fn upstream() -> Value {
         json!({
             "home": ".",
@@ -128,7 +128,8 @@ mod tests {
             "block_create_timeout": "15s",
             "bedrock_config": { "channel_id": "0101", "node_url": "http://localhost:18080" },
             "genesis": {
-                "channel_params": { "posting_timeout": 25, "exit_delay": 100 },
+                "channel_params": { "posting_timeout": 25, "finality_depth": 35 },
+                "salt": "11",
                 "actions": [
                     { "supply_account": { "recipient": { "identified": { "key": "aa" } }, "balance": 1 } },
                     { "supply_private_account": { "address": "Priv", "balance": 2 } },
@@ -139,7 +140,7 @@ mod tests {
         })
     }
 
-    const FAUCET_KEY: &str = "6aa4c365699b89d963ef85a59868b9612b6001f90750b4970662a62776332e81";
+    const FAUCET_KEY: &str = "00f00d1e62fa5278307fbde46d84a022f571caff20c157b2831884cc3cc2ae4c29";
 
     fn options<'a>(
         faucet: &'a Funded,
@@ -181,12 +182,14 @@ mod tests {
         assert!(out["metrics_listen_address"].is_null());
         assert!(out.get("metrics_address").is_none());
         assert!(out["gossip"].is_null());
-        // rc3 needs `exit_delay`, later tags `finality_depth`: the tag's own params stay.
-        assert_eq!(out["genesis"]["channel_params"]["exit_delay"], 100);
+        // The tag's own channel params and salt stay: v0.4.1 replaced `exit_delay` with
+        // `finality_depth`, and refuses a genesis without its salt.
+        assert_eq!(out["genesis"]["channel_params"]["finality_depth"], 35);
+        assert_eq!(out["genesis"]["salt"], "11");
     }
 
     #[test]
-    fn genesis_funds_by_public_key() {
+    fn genesis_funds_by_initial_key() {
         let out = patched(20, false).unwrap();
         let funded = |key: &str, balance: u64| json!({ "supply_account": { "recipient": { "identified": { "key": key } }, "balance": balance } });
         assert_eq!(

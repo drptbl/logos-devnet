@@ -1,7 +1,5 @@
 # Messaging
 
-> **This example waits for a `lez_core` built for LEZ v0.4.** logos-devnet runs LEZ v0.4 since v0.10.0, and the Logos catalog's `lez_core` 0.5.1 is built for v0.3, so sessions don't run yet. Until a v0.4 one ships, run this example with [logos-devnet v0.9.4](https://github.com/drptbl/logos-devnet/releases/tag/v0.9.4) and LEZ v0.3. It will be updated then.
-
 Two `logosctl` sessions, Alice and Bob, send a message and find each other's service through the devnet's messaging hub. Nothing goes through the public fleet: every node listens on `127.0.0.1`.
 
 `logos-devnet.toml` here gives the example a devnet of its own on a free port, the hub, and two sessions with `delivery_module` and `libp2p_module` installed.
@@ -34,6 +32,7 @@ source <(logos-devnet session env bob)
 topic=/devnet-example/1/hello/proto
 logosctl --json watch delivery_module > bob-events.log &
 call delivery_module subscribe "str:$topic"
+sleep 2
 ```
 
 Alice sends Bob a message:
@@ -45,7 +44,7 @@ sleep 5
 jq -r 'select(.event == "messageReceived") | .data.arg2._bytes | @base64d' bob-events.log   # hello-bob
 ```
 
-With the hub as their only peer, the nodes report `PartiallyConnected`, and that's enough. The message may arrive marked `history` rather than `live`: Bob's node picked it up from the hub's store.
+With the hub as their only peer, the nodes report `PartiallyConnected`, and that's enough. Give Bob's subscription a couple of seconds before Alice sends: with `delivery_module` 0.4.0, a message sent at once was lost. A message Bob's node picks up later from the hub's store arrives marked `history` rather than `live`.
 
 For discovery, each session's `libp2p_module` node takes the hub as its only bootstrap node. Alice advertises a service, and Bob looks it up:
 

@@ -25,10 +25,19 @@ use crate::runtime::{stdout_of, stdout_within};
 use crate::wallet_storage;
 
 const LEZ_CORE: &str = "lez_core";
-/// The `lez_core` sessions install. 0.5.1 is built on LEZ v0.3, which logos-devnet no longer
-/// runs, so sessions wait (see `devnet::SESSIONS_READY`): this becomes the first `lez_core`
-/// built on LEZ v0.4 that the Logos catalog publishes.
-const LEZ_CORE_VERSION: &str = "0.5.1";
+/// The `lez_core` sessions install: 0.8.0 is built on LEZ v0.4.1, and its wallet can use the
+/// devnet's sequencer (`force_rpc`) instead of starting one of its own.
+const LEZ_CORE_VERSION: &str = "0.8.0";
+/// `create_new`'s and `open`'s last argument: the wallet talks to the sequencer its config
+/// names, and `lez_core` starts none of its own.
+const FORCE_RPC: Arg = Arg::Bool(true);
+
+/// `create_new`'s and `open`'s arguments for the wallet at `config` and `storage`: an empty
+/// password, and the sequencer its config names.
+fn wallet_args<'a>(config: &'a str, storage: &'a str) -> [Arg<'a>; 4] {
+    [Arg::Str(config), Arg::Str(storage), Arg::Str(""), FORCE_RPC]
+}
+
 /// How long `stop` waits for a daemon to exit.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -567,6 +576,12 @@ impl Logosctl {
 
     /// Calls `method` on `module` with string arguments and returns its result.
     pub fn call(&self, module: &str, method: &str, args: &[&str]) -> Result<Value> {
+        let args: Vec<Arg> = args.iter().map(|a| Arg::Str(a)).collect();
+        self.call_args(module, method, &args)
+    }
+
+    /// `call` with arguments of any type logosctl takes.
+    fn call_args(&self, module: &str, method: &str, args: &[Arg]) -> Result<Value> {
         let argv = call_argv(module, method, args);
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
         call_result(self.run(&argv)?, &format!("{module}.{method}"))
@@ -580,7 +595,8 @@ impl Logosctl {
         args: &[&str],
         timeout: Duration,
     ) -> Result<Value> {
-        let out = stdout_within(self.cmd().args(call_argv(module, method, args)), timeout)
+        let args: Vec<Arg> = args.iter().map(|a| Arg::Str(a)).collect();
+        let out = stdout_within(self.cmd().args(call_argv(module, method, &args)), timeout)
             .map_err(install_hint)?;
         call_result(last_json(&out)?, &format!("{module}.{method}"))
     }
@@ -590,11 +606,13 @@ impl Logosctl {
         self.dir.exists() && stdout_within(self.cmd().args(["daemon", "status"]), timeout).is_ok()
     }
 
-    /// Creates the wallet with an empty password. `create_new` answers with the recovery
-    /// phrase, so nothing it printed is passed on, not even on failure.
+    /// Creates the wallet with an empty password, on the sequencer its config names
+    /// (`force_rpc`). `create_new` answers with the recovery phrase, so nothing it printed is
+    /// passed on, not even on failure.
     pub fn create_wallet(&self, config: &Path, storage: &Path) -> Result<()> {
         let (config, storage) = (path_text(config), path_text(storage));
-        self.call(LEZ_CORE, "create_new", &[&config, &storage, ""])
+        let args = wallet_args(&config, &storage);
+        self.call_args(LEZ_CORE, "create_new", &args)
             .map(drop)
             .map_err(|_| {
                 anyhow!(
@@ -614,37 +632,49 @@ impl Logosctl {
 
     /// Brings a started daemon back to work: `lez_core` loaded and the wallet open first, then
     /// the session's other `modules`, so one that won't load leaves a working wallet.
-    pub fn resume(
-        &self,
-        modules: &[String],
-        config: &Path,
-        storage: &Path,
-        sequencer: &str,
-    ) -> Result<()> {
+    pub fn resume(&self, modules: &[String], config: &Path, storage: &Path) -> Result<()> {
         self.load(&[LEZ_CORE.to_owned()])?;
-        self.ensure_wallet(config, storage, sequencer)?;
+        self.ensure_wallet(config, storage)?;
         self.load(modules)
     }
 
-    /// Makes sure `lez_core` has the session's wallet open on `sequencer`. `open` fails
-    /// while a wallet is open, so one open on another sequencer (an old port) is closed by
-    /// reloading `lez_core` first.
-    pub fn ensure_wallet(&self, config: &Path, storage: &Path, sequencer: &str) -> Result<()> {
+    /// Makes sure `lez_core` has the session's wallet open on the sequencer its `config` names.
+    /// One open there already is left as it is, with whatever an app hasn't saved yet. `open`
+    /// fails while a wallet is open, so one open on another sequencer (an old port) is closed
+    /// by reloading `lez_core` first.
+    pub fn ensure_wallet(&self, config: &Path, storage: &Path) -> Result<()> {
+        let sequencer = config_sequencer(config)?;
         let current = self.call(LEZ_CORE, "get_sequencer_addr", &[])?;
         let current = current.as_str().unwrap_or_default();
         if !current.is_empty() {
-            if same_url(current, sequencer) {
+            if same_url(current, &sequencer) {
                 return Ok(());
             }
             self.run(&["module", "reload", LEZ_CORE])?;
         }
         let (config, storage) = (path_text(config), path_text(storage));
-        let code = self.call(LEZ_CORE, "open", &[&config, &storage])?;
+        let code = self.call_args(LEZ_CORE, "open", &wallet_args(&config, &storage))?;
         if code != 0 {
             bail!("lez_core could not open the session's wallet (code {code})");
         }
         Ok(())
     }
+}
+
+/// The sequencer a wallet's `wallet_config.json` names.
+fn config_sequencer(config: &Path) -> Result<String> {
+    let text =
+        std::fs::read_to_string(config).with_context(|| format!("reading {}", config.display()))?;
+    let value: Value = serde_json::from_str(&text)?;
+    value["sequencer"]["sequencer_addr"]
+        .as_str()
+        .map(str::to_owned)
+        .with_context(|| format!("{} names no sequencer", config.display()))
+}
+
+/// URLs equal but for a trailing `/`: lez_core reports `http://127.0.0.1:3040/`.
+fn same_url(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
 /// `e`, saying to install logosctl when it wasn't found.
@@ -679,10 +709,21 @@ fn version_ok(version: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
 }
 
-/// `logosctl call`'s arguments, each of `args` as a string.
-fn call_argv(module: &str, method: &str, args: &[&str]) -> Vec<String> {
+/// An argument of a module call, as `logosctl call` takes it: a string with a `str:` prefix, a
+/// boolean bare.
+#[derive(Debug, Clone, Copy)]
+enum Arg<'a> {
+    Str(&'a str),
+    Bool(bool),
+}
+
+/// `logosctl call`'s arguments.
+fn call_argv(module: &str, method: &str, args: &[Arg]) -> Vec<String> {
     let mut argv = vec!["call".to_owned(), module.to_owned(), method.to_owned()];
-    argv.extend(args.iter().map(|a| format!("str:{a}")));
+    argv.extend(args.iter().map(|arg| match arg {
+        Arg::Str(text) => format!("str:{text}"),
+        Arg::Bool(value) => value.to_string(),
+    }));
     argv
 }
 
@@ -692,11 +733,6 @@ fn module_loaded(listed: &Value, name: &str) -> bool {
         all.iter()
             .any(|m| m["name"] == name && m["status"] == "loaded")
     })
-}
-
-/// URLs equal but for a trailing `/`: lez_core reports `http://127.0.0.1:3040/`.
-fn same_url(a: &str, b: &str) -> bool {
-    a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
 /// The last line of `out` that parses as JSON: logosctl may print notices before it.
@@ -758,59 +794,90 @@ pub(crate) mod tests {
         std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default()
     }
 
-    /// A logosctl whose lez_core has a wallet open on `addr` ("" for none).
-    fn lez_core_on(dir: &Path, addr: &str) -> Logosctl {
+    /// A logosctl whose lez_core has a wallet open on `open_on` ("" for none), and answers
+    /// `open` with `code`.
+    fn lez_core_with_wallet(dir: &Path, open_on: &str, code: &str) -> Logosctl {
         fake_logosctl(
             dir,
             &format!(
-                r#"case "$4" in
-  get_sequencer_addr) echo '{{"result":"{addr}","status":"ok"}}' ;;
-  open) echo '{{"result":0,"status":"ok"}}' ;;
+                r#"case "$2 $4" in
+  "call get_sequencer_addr") echo '{{"result":"{open_on}","status":"ok"}}' ;;
+  "call open") echo '{{"result":{code},"status":"ok"}}' ;;
   *) echo '{{"status":"ok"}}' ;;
 esac"#
             ),
         )
     }
 
-    fn ensure(ctl: &Logosctl) {
-        ctl.ensure_wallet(
-            Path::new("/w/c.json"),
-            Path::new("/w/s.json"),
-            "http://127.0.0.1:3055",
+    /// `ensure_wallet` with a wallet config in `dir` that names the devnet on port 3040, and
+    /// the calls it made.
+    fn ensure(dir: &Path, open_on: &str, code: &str) -> (Result<()>, String) {
+        let config = dir.join("c.json");
+        std::fs::write(
+            &config,
+            r#"{"sequencer":{"sequencer_addr":"http://127.0.0.1:3040"}}"#,
         )
         .unwrap();
+        let ctl = lez_core_with_wallet(dir, open_on, code);
+        let done = ctl.ensure_wallet(&config, Path::new("/w/s.json"));
+        (done, calls(dir))
+    }
+
+    const ASK: &str = "--json call lez_core get_sequencer_addr\n";
+
+    fn open(dir: &Path) -> String {
+        format!(
+            "--json call lez_core open str:{} str:/w/s.json str: true\n",
+            dir.join("c.json").display()
+        )
     }
 
     #[test]
-    fn opens_a_closed_wallet_with_string_arguments() {
+    fn opens_the_wallet_on_the_sequencer_its_config_names() {
         let dir = tempfile::tempdir().unwrap();
-        ensure(&lez_core_on(dir.path(), ""));
+        let (done, calls) = ensure(dir.path(), "", "0");
+        done.unwrap();
+        // The password is empty, and `force_rpc` goes bare: `str:true` would be a string.
+        assert_eq!(calls, format!("{ASK}{}", open(dir.path())));
+    }
+
+    #[test]
+    fn leaves_a_wallet_open_on_its_sequencer_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        // Opening it again would drop what an app hasn't saved yet.
+        let (done, calls) = ensure(dir.path(), "http://127.0.0.1:3040/", "-1");
+        done.unwrap();
+        assert_eq!(calls, ASK);
+    }
+
+    #[test]
+    fn reopens_a_wallet_open_on_an_old_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let (done, calls) = ensure(dir.path(), "http://127.0.0.1:3041/", "0");
+        done.unwrap();
         assert_eq!(
-            calls(dir.path()),
-            "--json call lez_core get_sequencer_addr\n\
-             --json call lez_core open str:/w/c.json str:/w/s.json\n"
+            calls,
+            format!("{ASK}--json module reload lez_core\n{}", open(dir.path()))
         );
     }
 
     #[test]
-    fn leaves_a_wallet_open_on_the_right_sequencer() {
+    fn fails_when_lez_core_wont_open_the_wallet() {
         let dir = tempfile::tempdir().unwrap();
-        ensure(&lez_core_on(dir.path(), "http://127.0.0.1:3055/"));
-        assert_eq!(
-            calls(dir.path()),
-            "--json call lez_core get_sequencer_addr\n"
-        );
+        let (done, _) = ensure(dir.path(), "", "-1");
+        let err = done.unwrap_err();
+        assert!(err.to_string().contains("could not open"), "{err:#}");
     }
 
     #[test]
-    fn reopens_a_wallet_left_on_an_old_port() {
+    fn creates_the_wallet_on_the_sequencer_its_config_names() {
         let dir = tempfile::tempdir().unwrap();
-        ensure(&lez_core_on(dir.path(), "http://127.0.0.1:3040/"));
+        let ctl = fake_logosctl(dir.path(), r#"echo '{"result":"phrase","status":"ok"}'"#);
+        ctl.create_wallet(Path::new("/w/c.json"), Path::new("/w/s.json"))
+            .unwrap();
         assert_eq!(
             calls(dir.path()),
-            "--json call lez_core get_sequencer_addr\n\
-             --json module reload lez_core\n\
-             --json call lez_core open str:/w/c.json str:/w/s.json\n"
+            "--json call lez_core create_new str:/w/c.json str:/w/s.json str: true\n"
         );
     }
 
@@ -872,7 +939,7 @@ esac"#,
         assert!(missing("chat_module@0.3.0").unwrap().is_empty());
         assert!(missing("chat_module").unwrap().is_empty());
         assert!(
-            missing("lez_core@0.5.1").unwrap().is_empty(),
+            missing("lez_core@0.8.0").unwrap().is_empty(),
             "lez_core's pin"
         );
         // Another version would need the session made again: say so, rather than ignore it.
@@ -917,7 +984,7 @@ esac"#,
         let ctl = fake_logosctl(
             dir.path(),
             r#"case "$2 $3" in
-  "package ls") echo '[{"name":"lez_core","version":"0.5.1"},{"name":"chat_module","version":"0.3.0"}]' ;;
+  "package ls") echo '[{"name":"lez_core","version":"0.8.0"},{"name":"chat_module","version":"0.3.0"}]' ;;
 esac"#,
         );
         assert_eq!(
@@ -941,13 +1008,14 @@ esac"#,
 esac"#,
         );
         let modules = ["lez_core".to_owned(), "chat_module".to_owned()];
+        let config = dir.path().join("c.json");
+        std::fs::write(
+            &config,
+            r#"{"sequencer":{"sequencer_addr":"http://127.0.0.1:3040"}}"#,
+        )
+        .unwrap();
         let err = ctl
-            .resume(
-                &modules,
-                Path::new("/w/c.json"),
-                Path::new("/w/s.json"),
-                "http://127.0.0.1:3055",
-            )
+            .resume(&modules, &config, Path::new("/w/s.json"))
             .unwrap_err();
         assert!(format!("{err:#}").contains("chat_module"), "{err:#}");
         let calls = calls(dir.path());
@@ -1072,7 +1140,7 @@ esac"#,
         let storage = dir.path().join("s.json");
         std::fs::write(&storage, SYNCED_STORAGE).unwrap();
         // No session directory: its daemon doesn't run, so nothing is asked of logosctl.
-        let ctl = lez_core_on(dir.path(), "");
+        let ctl = lez_core_with_wallet(dir.path(), "", "0");
         ctl.forget_chain(&storage).unwrap();
         assert_eq!(calls(dir.path()), "");
         let stored: Value =
@@ -1224,7 +1292,7 @@ esac"#,
     /// lists.
     fn package_manager(dir: &Path, download: Option<&str>) -> Logosctl {
         let packages = [
-            ("lez_core", "0.5.1"),
+            ("lez_core", "0.8.0"),
             ("chat_module", "0.3.0"),
             ("delivery_module", "0.3.3"),
         ];
@@ -1242,7 +1310,7 @@ esac"#,
             dir,
             &format!(
                 r#"case "$2 $3 $4" in
-  "package install lez_core") echo '{{"changes":[{{"name":"lez_core","toVersion":"0.5.1"}}]}}' ;;
+  "package install lez_core") echo '{{"changes":[{{"name":"lez_core","toVersion":"0.8.0"}}]}}' ;;
   "package install chat_module") echo '{{"changes":[{{"name":"chat_module","toVersion":"0.3.0"}},{{"name":"delivery_module","toVersion":"0.3.3"}}]}}' ;;
 {shows}  "package download "*) printf '%s' "{content}" > "$8/$4-$6.lgx"; echo '{{"status":"ok"}}' ;;
   *) echo '{{"status":"ok"}}' ;;
@@ -1252,18 +1320,18 @@ esac"#
     }
 
     #[test]
-    fn pins_lez_core_to_the_v0_3_line() {
+    fn pins_lez_core_to_the_one_built_on_the_devnets_lez() {
         let dir = tempfile::tempdir().unwrap();
         let ctl = package_manager(dir.path(), None);
         ctl.install(&["lez_core".into()], &dir.path().join("packages"))
             .unwrap();
         let log = calls(dir.path());
         assert!(
-            log.contains("--json package install lez_core --version 0.5.1 --dry-run\n"),
+            log.contains("--json package install lez_core --version 0.8.0 --dry-run\n"),
             "{log}"
         );
         assert!(
-            log.contains("package download lez_core --version 0.5.1 -o"),
+            log.contains("package download lez_core --version 0.8.0 -o"),
             "{log}"
         );
     }
@@ -1279,7 +1347,7 @@ esac"#
         let first = calls(dir.path());
         assert_eq!(first.matches("package download").count(), 3, "{first}");
         for package in [
-            "lez_core-0.5.1",
+            "lez_core-0.8.0",
             "chat_module-0.3.0",
             "delivery_module-0.3.3",
         ] {
@@ -1308,14 +1376,14 @@ esac"#
         let packages = dir.path().join("packages");
         std::fs::create_dir_all(&packages).unwrap();
         // Left half-written by an interrupted run.
-        std::fs::write(packages.join("lez_core-0.5.1.lgx"), "lez_c").unwrap();
+        std::fs::write(packages.join("lez_core-0.8.0.lgx"), "lez_c").unwrap();
         package_manager(dir.path(), None)
             .install(&["lez_core".into()], &packages)
             .unwrap();
         assert!(calls(dir.path()).contains("package download lez_core"));
         assert_eq!(
-            std::fs::read_to_string(packages.join("lez_core-0.5.1.lgx")).unwrap(),
-            "lez_core-0.5.1"
+            std::fs::read_to_string(packages.join("lez_core-0.8.0.lgx")).unwrap(),
+            "lez_core-0.8.0"
         );
     }
 
@@ -1340,10 +1408,10 @@ esac"#
         let packages = dir.path().join("packages");
         std::fs::create_dir_all(&packages).unwrap();
         // Another home put it in the shared directory, and nothing can check it.
-        let planted = packages.join("lez_core-0.5.1.lgx");
+        let planted = packages.join("lez_core-0.8.0.lgx");
         std::fs::write(&planted, "planted").unwrap();
         // A download a crashed process left a day ago.
-        let left = packages.join(".part-1-lez_core-0.5.1.lgx");
+        let left = packages.join(".part-1-lez_core-0.8.0.lgx");
         std::fs::create_dir(&left).unwrap();
         let day_ago = std::time::SystemTime::now() - Duration::from_secs(25 * 3600);
         std::fs::File::open(&left)
@@ -1353,8 +1421,8 @@ esac"#
         let ctl = fake_logosctl(
             dir.path(),
             r#"case "$2 $3 $4" in
-  "package install lez_core") echo '{"changes":[{"name":"lez_core","toVersion":"0.5.1"}]}' ;;
-  "package show lez_core") echo '{"versions":[{"manifest":{"version":"0.5.1"}}]}' ;;
+  "package install lez_core") echo '{"changes":[{"name":"lez_core","toVersion":"0.8.0"}]}' ;;
+  "package show lez_core") echo '{"versions":[{"manifest":{"version":"0.8.0"}}]}' ;;
   "package download "*) printf fresh > "$8/$4-$6.lgx"; echo '{"status":"ok"}' ;;
   *) echo '{"status":"ok"}' ;;
 esac"#,
@@ -1401,7 +1469,7 @@ esac"#
 
     #[test]
     fn takes_only_plain_versions() {
-        assert!(check_version("0.5.1").is_ok());
+        assert!(check_version("0.8.0").is_ok());
         assert!(check_version("1.0.0-rc1+build").is_ok());
         for odd in ["", "-x", "../x", "1/2", "0.5 1"] {
             assert!(check_version(odd).is_err(), "{odd}");

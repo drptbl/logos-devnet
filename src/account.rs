@@ -46,20 +46,17 @@ impl PublicId {
         }
     }
 
-    /// The public account `key` (64 hex digits, as `public_key_of` gives it) controls: the
-    /// SHA-256 of LEZ's public account prefix and the key, the same on v0.3 and v0.4.
-    pub fn of_key(key: &str) -> Result<Self> {
-        use sha2::{Digest, Sha256};
-        const PREFIX: &[u8; 32] = b"/LEE/v0.3/AccountId/Public/\x00\x00\x00\x00\x00";
-        let Some(key) = hex32(key) else {
-            bail!("{key} is not a public key (64 hex characters)");
-        };
-        let id: [u8; 32] = Sha256::new()
-            .chain_update(PREFIX)
-            .chain_update(key)
-            .finalize()
-            .into();
-        Ok(Self(bs58::encode(id).into_string()))
+    /// The public account whose nonce-0 key is `key`, an initial key as `initial_key_of` gives
+    /// it: `Sha256(PREFIX || Sha256(PREFIX_SCHNORR || commitment))`, as LEZ v0.4.1 derives it.
+    pub fn of_initial_key(key: &str) -> Result<Self> {
+        let commitment = key
+            .strip_prefix(SCHNORR)
+            .and_then(hex32)
+            .with_context(|| format!("{key} is not an initial key (00 and 64 hex characters)"))?;
+        let inner = sha256(&[PREFIX_SCHNORR, &commitment]);
+        Ok(Self(
+            bs58::encode(sha256(&[PUBLIC_PREFIX, &inner])).into_string(),
+        ))
     }
 
     /// The bare base58 id.
@@ -77,21 +74,57 @@ impl PublicId {
         let bytes = bs58::decode(&self.0)
             .into_vec()
             .expect("validated in parse");
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        hex(&bytes)
     }
 }
 
-/// The public key of `secret` (64 hex digits) as LEZ writes it: the x coordinate of its
-/// secp256k1 public key, in hex. What a LEZ v0.4 genesis and `send --to-pk` take.
-pub fn public_key_of(secret: &str) -> Result<String> {
+/// LEZ v0.4.1's domain tags, each 32 bytes.
+const PUBLIC_PREFIX: &[u8] = b"/LEE/v0.3/AccountId/Public/\x00\x00\x00\x00\x00";
+const PREFIX_SCHNORR: &[u8] = b"/LEE/v0.3/AccountId/Public/Schn/";
+const KEY_SEED: &[u8] =
+    b"/LEE/v0.3/KeySeed/\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+const KEY_GEN: &[u8] = b"/LEE/v0.3/KeyGen/Schnorr/\x00\x00\x00\x00\x00\x00\x00";
+const KEY_COMMITMENT: &[u8] = b"/LEE/v0.3/KeyCommitment/Schnorr/";
+
+/// The key type byte an initial key starts with, in hex: Schnorr, the only type a public
+/// account's nonce-0 key has.
+const SCHNORR: &str = "00";
+
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    parts
+        .iter()
+        .fold(Sha256::new(), |hasher, part| hasher.chain_update(part))
+        .finalize()
+        .into()
+}
+
+/// The initial key of the public account `secret` (64 hex digits) controls, as LEZ v0.4.1
+/// writes it: `00` (Schnorr) and the commitment to its nonce-0 key, 66 hex digits. What a
+/// genesis funds, `send --to-initial-key` pays and `wallet account get --keys` prints.
+///
+/// The nonce-0 key comes from a seed of the secret, the key type and the nonce, as the first
+/// of 256 hashes of it that is a valid secp256k1 scalar; the commitment is the hash of its
+/// x-only public key.
+pub fn initial_key_of(secret: &str) -> Result<String> {
     use k256::elliptic_curve::sec1::ToEncodedPoint;
-    let bytes = hex32(secret).context("a private key is 64 hex characters")?;
-    let secret = k256::SecretKey::from_bytes(&bytes.into())
-        .ok()
-        .context("not a valid private key")?;
-    let point = secret.public_key().to_encoded_point(false);
+    let secret = hex32(secret).context("a secret is 64 hex characters")?;
+    let nonce_zero = 0u128.to_le_bytes();
+    let seed = sha256(&[KEY_SEED, &secret, &[0], &nonce_zero]);
+    let signing_key = (0..=u8::MAX)
+        .find_map(|counter| {
+            let candidate = sha256(&[KEY_GEN, &seed, &[counter]]);
+            k256::SecretKey::from_bytes(&candidate.into()).ok()
+        })
+        .context("no valid key among 256 candidates")?;
+    let point = signing_key.public_key().to_encoded_point(false);
     let x = point.x().context("the public key has no x coordinate")?;
-    Ok(x.iter().map(|b| format!("{b:02x}")).collect())
+    let commitment = sha256(&[KEY_COMMITMENT, x]);
+    Ok(format!("{SCHNORR}{}", hex(&commitment)))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// 32 bytes from 64 hex characters.
@@ -120,22 +153,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn derives_a_public_key_and_its_account_id_as_the_wallet_does() {
-        // From LEZ v0.3.1's wallet: `account import public --private-key 0101…01`, and
-        // `account new public`, which prints the key it made.
-        let secret = "01".repeat(32);
-        let key = public_key_of(&secret).unwrap();
+    fn derives_an_initial_key_and_its_account_id_as_the_wallet_does() {
+        // From LEZ v0.4.1's wallet: `account import public --secret <s>`, then
+        // `account get --keys`, for LEZ's two test secrets; and `account new public`, which
+        // prints the initial key it made.
+        for (secret, key, id) in [
+            (
+                "10a26a9aec7d34b82364eeae45c5294dbb0a764b000b94eeb9b58511dc487c4d",
+                "00f00d1e62fa5278307fbde46d84a022f571caff20c157b2831884cc3cc2ae4c29",
+                "7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain",
+            ),
+            (
+                "717940b1cc55e5d6b2066dbf1d9a3f26f212f4db08d02388177fcfedd8a9be1b",
+                "000223ea30d102c2f066dca058325ee30af21c23cf4dd9a16c3e4ab190ba0b49cb",
+                "6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh",
+            ),
+        ] {
+            assert_eq!(initial_key_of(secret).unwrap(), key);
+            assert_eq!(PublicId::of_initial_key(key).unwrap().as_str(), id);
+        }
+        let made = "002368bd9faed654ec2b95a6141dc3aaef46cac081e36a15bf6669ebce2685b29d";
         assert_eq!(
-            PublicId::of_key(&key).unwrap().as_str(),
-            "B1UN3hPgxacgHKBRoThcAmsPajGcUf6YXUhgB36x4DAd"
+            PublicId::of_initial_key(made).unwrap().as_str(),
+            "6im8jLrRtqamrDJGBfQgf7GiFov6MJW5U5vVMTbV6bP7"
         );
-        let made = "4afc5da3b6acabc4892dddb1e49226599326ae3a6a700828e395b5bc9a4b30ba";
-        assert_eq!(
-            PublicId::of_key(made).unwrap().as_str(),
-            "23cbN9uZbLU1zhcuiZ1qu1eneL8ed8HeHzDEF1br6rEd"
-        );
-        assert!(public_key_of("zz").is_err());
-        assert!(PublicId::of_key("abc").is_err());
+    }
+
+    #[test]
+    fn refuses_malformed_secrets_and_initial_keys() {
+        assert!(initial_key_of("zz").is_err());
+        let commitment = "f00d1e62fa5278307fbde46d84a022f571caff20c157b2831884cc3cc2ae4c29";
+        for bad in [
+            "",
+            "abc",
+            commitment,
+            &format!("01{commitment}"),
+            &format!("00{commitment}00"),
+        ] {
+            assert!(PublicId::of_initial_key(bad).is_err(), "{bad:?}");
+        }
     }
 
     // A real account id from the LEZ testnet, in base58 and in hex.

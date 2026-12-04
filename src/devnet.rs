@@ -15,7 +15,7 @@ use crate::chain_config::{self, ChainOptions, Funded};
 use crate::envfile::{self, Env};
 use crate::fetch;
 use crate::groups::{self, Group, GroupInfo};
-use crate::home::{DEFAULT_LEZ, Home, RuntimeKind, Settings, V0_3_RELEASE, write_json};
+use crate::home::{DEFAULT_LEZ, Home, OldLine, RuntimeKind, Settings, write_json};
 use crate::messaging::{Hub, Wants};
 use crate::project::{ProgramSource, ProgramSpec, Project};
 use crate::report::{
@@ -32,17 +32,6 @@ const FAUCET_BALANCE: u64 = 1_000_000_000_000_000_000;
 const FAUCET_LABEL: &str = "faucet";
 /// What `fund`, sessions and account groups send when no amount is given.
 pub const DEFAULT_FUND: u64 = 10_000_000_000;
-/// Whether sessions run. They wait for a `lez_core` built for LEZ v0.4 in the Logos catalog: the
-/// newest, 0.5.1, is built for v0.3 and can't drive a v0.4 chain. Once one ships, pin it in
-/// `session::LEZ_CORE_VERSION`, open wallets with its `force_rpc` (it runs a sequencer of its own
-/// otherwise), and turn this on.
-const SESSIONS_READY: bool = false;
-
-/// Why sessions don't run yet.
-pub(crate) const SESSIONS_WAIT: &str = "sessions don't run yet: they need a lez_core built for LEZ v0.4, \
-     and the Logos catalog has only 0.5.1, built for v0.3. Drop [sessions] from the project \
-     file for now, or use logos-devnet v0.9.4 with LEZ v0.3";
-
 /// How `up` waits for a starting sequencer's first block. A long chain replays first, logging
 /// a different line for each block (186k blocks took 34 min), so `up` waits as long as the log
 /// shows something new. A sequencer stuck repeating one line counts as quiet.
@@ -188,6 +177,7 @@ impl Devnet {
     /// shared devnet keeps what it runs with, and a chain keeps its LEZ tag and dev mode. True
     /// when a chain exists.
     pub fn check_chain_for_project(&self) -> Result<bool> {
+        self.require_current_line()?;
         let wanted = self.with_project_settings(&UpOptions::default(), self.runtime.running())?;
         let has_chain = self.home.has_chain();
         if has_chain {
@@ -306,8 +296,24 @@ impl Devnet {
     }
 
     fn require_running(&self) -> Result<()> {
+        self.require_current_line()?;
         if !self.runtime.running() {
             bail!("the devnet is not running: run `logos-devnet up`");
+        }
+        Ok(())
+    }
+
+    /// Refuses a home whose chain ran an older LEZ line: its wallets can't pay or be paid on
+    /// this release's, so only `reset` moves it on.
+    fn require_current_line(&self) -> Result<()> {
+        if let Some(line) = self.home.old_line(&self.settings.lez) {
+            let name = line.name;
+            bail!(
+                "this home runs LEZ {name}. `logos-devnet reset` starts it on LEZ {DEFAULT_LEZ}, \
+                 with its {name} wallets, account groups and sessions moved aside, to \
+                 wallet-{name}/, accounts-{name}/ and sessions-{name}/. {}",
+                line.release
+            );
         }
         Ok(())
     }
@@ -324,8 +330,8 @@ impl Devnet {
 
     /// Starts the devnet with `opts` applied, on a new chain when `wipe`. Everything that can
     /// fail runs before the running sequencer is stopped, the settings saved or the chain
-    /// deleted, so a bad option leaves the devnet as it was. A home that ran LEZ v0.3 is the
-    /// exception: `reset` moves its wallets aside (see `move_v0_3_aside`) before the steps that
+    /// deleted, so a bad option leaves the devnet as it was. A home that ran an old LEZ line is
+    /// the exception: `reset` moves its wallets aside (see `move_aside`) before the steps that
     /// need the new ones, and a `reset` run again after a failure doesn't move them twice.
     fn launch(self, opts: &UpOptions, wipe: bool) -> Result<Status> {
         // A tag asked for, by flag or project file, is checked before anything else says
@@ -339,14 +345,10 @@ impl Devnet {
         }
         let running = self.runtime.running();
         let mut settings = opts.apply(self.with_project_settings(opts, running && !wipe)?);
-        let moves_v0_3 = self.home.runs_v0_3(&self.settings.lez);
-        if moves_v0_3 {
+        let old_line = self.home.old_line(&self.settings.lez);
+        if old_line.is_some() {
             if !wipe {
-                bail!(
-                    "this home runs LEZ v0.3. `logos-devnet reset` starts it on LEZ v0.4, with \
-                     its v0.3 wallets, account groups and sessions moved aside, to \
-                     wallet-v0.3/, accounts-v0.3/ and sessions-v0.3/. {V0_3_RELEASE}"
-                );
+                self.require_current_line()?;
             }
             if asked.is_none() {
                 settings.lez = DEFAULT_LEZ.into();
@@ -389,8 +391,8 @@ impl Devnet {
         }
 
         next.runtime.prepare(opts.rebuild)?;
-        if moves_v0_3 {
-            self.move_v0_3_aside()?;
+        if let Some(line) = old_line {
+            self.move_aside(line)?;
         }
         let faucet = next.dev_faucet()?;
         if continuing && funds_another_faucet(self.settings.faucet.as_ref(), &faucet) {
@@ -476,9 +478,9 @@ impl Devnet {
         Ok(wanted)
     }
 
-    /// Moves a LEZ v0.3 home's wallets, account groups and sessions aside (see
-    /// `Home::move_v0_3_aside`), with each session's daemon stopped first.
-    fn move_v0_3_aside(&self) -> Result<()> {
+    /// Moves the wallets, account groups and sessions of a home that ran `line` aside (see
+    /// `Home::move_aside`), with each session's daemon stopped first.
+    fn move_aside(&self, line: OldLine) -> Result<()> {
         // A daemon left running would keep a moved directory open, out of reach.
         for session in session::list(&self.home.sessions_dir())? {
             let ctl = session.logosctl();
@@ -492,11 +494,13 @@ impl Devnet {
                 );
             }
         }
-        let moved = self.home.move_v0_3_aside()?;
+        let moved = self.home.move_aside(line)?;
         if !moved.is_empty() {
             eprintln!(
-                "This home ran LEZ v0.3: its {} are kept as they were, for logos-devnet v0.9.4.",
-                moved.join(", ")
+                "This home ran LEZ {}: its {} are kept as they were. {}",
+                line.name,
+                moved.join(", "),
+                line.release
             );
         }
         Ok(())
@@ -532,9 +536,6 @@ impl Devnet {
                 self.runtime.check_wallet_file(&binary)?;
             }
         }
-        if self.refuses_sessions() {
-            bail!("{SESSIONS_WAIT}");
-        }
         if self.needs_logosctl() && !logosctl_on_path() {
             bail!(
                 "sessions and the messaging hub need logosctl, the Logos Core CLI, on your PATH. \
@@ -544,15 +545,6 @@ impl Devnet {
             );
         }
         self.check_hub_ports()
-    }
-
-    /// Whether the project asks for sessions, which don't run yet (see `SESSIONS_READY`).
-    pub fn refuses_sessions(&self) -> bool {
-        !SESSIONS_READY
-            && self
-                .project
-                .as_ref()
-                .is_some_and(|p| !p.sessions.is_empty())
     }
 
     /// Fails when a port the hub keeps is taken while the hub doesn't run, so `up` couldn't
@@ -739,7 +731,7 @@ impl Devnet {
                         "account".into(),
                         "import".into(),
                         "public".into(),
-                        "--private-key".into(),
+                        "--secret".into(),
                         secret.clone(),
                     ]
                 })
@@ -750,9 +742,9 @@ impl Devnet {
                 .zip(&outputs)
                 .map(|(secret, out)| {
                     let id = first_public_id(out).context("the wallet made no account")?;
-                    let key = crate::account::public_key_of(secret)?;
+                    let key = crate::account::initial_key_of(secret)?;
                     // A key that names another account would fund the wrong one at genesis.
-                    if PublicId::of_key(&key)? != id {
+                    if PublicId::of_initial_key(&key)? != id {
                         bail!(
                             "the wallet made {} from a key that names another",
                             id.wallet_form()
@@ -850,7 +842,9 @@ impl Devnet {
         // Funding only needs the dev wallet: a daemon that won't start doesn't cost the
         // account its funds.
         let funded = if new_chain {
-            self.send(&info.account, None, info.funded).map(drop)
+            self.known_key(&info.account)
+                .and_then(|key| self.send(&info.account, key.as_deref(), info.funded))
+                .map(drop)
         } else {
             Ok(())
         };
@@ -862,7 +856,6 @@ impl Devnet {
             &info.modules,
             &session.wallet_config(),
             &session.wallet_storage(),
-            &self.settings.sequencer_url(),
         )?;
         self.join_hub(&ctl)?;
         funded
@@ -934,7 +927,7 @@ impl Devnet {
         )
     }
 
-    /// Sends `amount` lepta from the faucet to `to`, whose public key is `key` when known, and
+    /// Sends `amount` lepta from the faucet to `to`, whose initial key is `key` when known, and
     /// returns its new balance.
     fn send(&self, to: &PublicId, key: Option<&str>, amount: u128) -> Result<u128> {
         let args = transfer_args(self.faucet()?, to, key, amount);
@@ -951,19 +944,31 @@ impl Devnet {
         }
     }
 
-    /// The public key of `id` when logos-devnet holds it: a group account's, or one in the dev
-    /// wallet, such as the faucet. Read where the key lives, so it can't drift from it.
+    /// The initial key of `id` when logos-devnet holds it: a group account's, or one in the dev
+    /// wallet, such as the faucet, or in a session's wallet. Read where the key lives, so it
+    /// can't drift from it.
     fn known_key(&self, id: &PublicId) -> Result<Option<String>> {
         for group in groups::list(&self.home.groups_dir())? {
             if let Some(account) = group.info()?.accounts.iter().find(|a| &a.id == id) {
                 return Ok(Some(account.checked_key()?.to_owned()));
             }
         }
-        let storage = self
+        let dev_wallet = self
             .home
             .wallet_dir()
             .join(crate::wallet_storage::STORAGE_FILE);
-        crate::wallet_storage::public_key(&storage, id)
+        if let Some(key) = crate::wallet_storage::initial_key(&dev_wallet, id)? {
+            return Ok(Some(key));
+        }
+        // A session's broken wallet costs only its own account's key, not every payment's.
+        for session in session::list(&self.home.sessions_dir())? {
+            match crate::wallet_storage::initial_key(&session.wallet_storage(), id) {
+                Ok(Some(key)) => return Ok(Some(key)),
+                Ok(None) => {}
+                Err(e) => eprintln!("session {}: its wallet: {e:#}", session.name),
+            }
+        }
+        Ok(None)
     }
 
     /// Sets a new chain up from `config`: `setup` writes its channel signing key and funding key
@@ -1169,14 +1174,14 @@ impl Devnet {
     }
 
     /// Sends `amount` lepta from the faucet to `account`. LEZ v0.4 pays an account it has
-    /// never seen only by its public key, `key`.
+    /// never seen only by its initial key, `key`.
     pub fn fund(&self, account: &str, amount: u128, key: Option<&str>) -> Result<Balance> {
         let to = PublicId::parse(account)?;
         if let Some(key) = key
-            && PublicId::of_key(key)? != to
+            && PublicId::of_initial_key(key)? != to
         {
             bail!(
-                "that public key names another account than {}",
+                "that initial key names another account than {}",
                 to.wallet_form()
             );
         }
@@ -1189,7 +1194,7 @@ impl Devnet {
         };
         if key.is_none() && !self.rpc().account_in_use(&to)? {
             bail!(
-                "{} has never been used, and LEZ pays such an account only by its public \
+                "{} has never been used, and LEZ pays such an account only by its initial \
                  key: pass it with `--key <hex>`, as `wallet account new public` printed it or \
                  `wallet account get --keys` prints it",
                 to.wallet_form()
@@ -1206,6 +1211,7 @@ impl Devnet {
     /// each funded with `amount`, now when the devnet runs, else when it starts.
     pub fn accounts_new(&self, name: &str, count: usize, amount: u64) -> Result<GroupSummary> {
         groups::check_spec(count, amount)?;
+        self.require_current_line()?;
         self.runtime.prepare(false)?;
         self.make_group(name, count, amount)?;
         if self.runtime.running() {
@@ -1252,9 +1258,6 @@ impl Devnet {
         if session.exists() {
             bail!("session {name} exists. `logos-devnet session rm {name}` first");
         }
-        if !SESSIONS_READY {
-            bail!("{SESSIONS_WAIT}");
-        }
         let modules = session::modules_with(extra)?;
         // Fails before any work when there is no faucet yet.
         self.faucet()?;
@@ -1300,12 +1303,7 @@ impl Devnet {
         let wake = || -> Result<()> {
             if session.start_daemon(&ctl, self.settings.dev_mode, &self.session_storage())? {
                 // A daemon that started now has nothing loaded: bring the session back first.
-                ctl.resume(
-                    &had,
-                    &session.wallet_config(),
-                    &session.wallet_storage(),
-                    &self.settings.sequencer_url(),
-                )?;
+                ctl.resume(&had, &session.wallet_config(), &session.wallet_storage())?;
             }
             Ok(())
         };
@@ -1335,7 +1333,6 @@ impl Devnet {
             &info.modules,
             &session.wallet_config(),
             &session.wallet_storage(),
-            &self.settings.sequencer_url(),
         )?;
         self.join_hub(&ctl)?;
         Ok(missing)
@@ -1368,7 +1365,8 @@ impl Devnet {
             funded: amount,
         };
         session.save_info(&info)?;
-        self.send(&info.account, None, amount)?;
+        let key = self.known_key(&info.account)?;
+        self.send(&info.account, key.as_deref(), amount)?;
         // The session is made and funded either way: the next `up` joins it again.
         if let Err(e) = self.join_hub(&ctl) {
             eprintln!("session {}: {e:#}", session.name);
@@ -1998,13 +1996,13 @@ fn wallet_config(sequencer: &str) -> Value {
 }
 
 /// The wallet's arguments that send `amount` lepta from `from` to `to`. LEZ takes an account
-/// it has never seen only when the payment names its public key (`key`), and then refuses `--to`
-/// beside it.
+/// it has never seen only when the payment names its initial key (`key`), and then refuses
+/// `--to` beside it.
 fn transfer_args(from: &PublicId, to: &PublicId, key: Option<&str>, amount: u128) -> Vec<String> {
     let mut args: Vec<String> = vec!["auth-transfer".into(), "send".into(), "--from".into()];
     args.push(from.wallet_form());
     match key {
-        Some(key) => args.extend(["--to-pk".into(), key.to_owned()]),
+        Some(key) => args.extend(["--to-initial-key".into(), key.to_owned()]),
         None => args.extend(["--to".into(), to.wallet_form()]),
     }
     args.extend(["--amount".into(), amount.to_string()]);
@@ -2647,34 +2645,56 @@ mod tests {
         let to = PublicId::parse("6YvesSEDWW25kpi8SSki2c8o5m3uACsigvGnNQ6wMruh").unwrap();
         let to_id = format!("Public/{}", to.as_str());
         // LEZ admits an account it has never seen only when the payment names its key.
-        let by_key = transfer_args(&faucet, &to, Some("ab"), 5);
+        let by_key = transfer_args(&faucet, &to, Some("00ab"), 5);
         assert!(
-            by_key.windows(2).any(|w| w == ["--to-pk", "ab"]),
+            by_key.windows(2).any(|w| w == ["--to-initial-key", "00ab"]),
             "{by_key:?}"
         );
         assert!(
             !by_key.contains(&"--to".to_owned()),
-            "--to and --to-pk conflict"
+            "--to and --to-initial-key conflict"
         );
         assert!(transfer_args(&faucet, &to, None, 5).contains(&to_id));
     }
 
     #[test]
-    fn refuses_sessions_until_a_lez_core_for_v0_4_ships() {
+    fn knows_the_key_of_a_sessions_account() {
         let dir = tempfile::tempdir().unwrap();
-        let devnet = devnet_with_file(dir.path(), "home = \"home\"\n[sessions.alice]\n");
-        assert!(devnet.refuses_sessions());
-        let err = devnet.check_needs(|| true).unwrap_err();
-        assert!(err.to_string().contains("lez_core"), "{err}");
-        let err = devnet.session_new("bob", &[], 1).unwrap_err();
-        assert!(err.to_string().contains("lez_core"), "{err}");
+        let devnet = devnet_in(&dir.path().join("home"));
+        let wallet = devnet.home.sessions_dir().join("alice").join("wallet");
+        std::fs::create_dir_all(&wallet).unwrap();
+        // As the v0.4.1 wallet in lez_core 0.8.0 writes it, with LEZ's first test secret.
+        std::fs::write(
+            wallet.join(crate::wallet_storage::STORAGE_FILE),
+            r#"{"key_chain":{"accounts":[{"Public":{"account_id":"7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain","chain_index":[],"data":{"secret":"10a26a9aec7d34b82364eeae45c5294dbb0a764b000b94eeb9b58511dc487c4d"}}}]},"last_synced_block":0}"#,
+        )
+        .unwrap();
+        let id = |id| PublicId::parse(id).unwrap();
+        assert_eq!(
+            devnet
+                .known_key(&id("7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain"))
+                .unwrap()
+                .as_deref(),
+            Some("00f00d1e62fa5278307fbde46d84a022f571caff20c157b2831884cc3cc2ae4c29")
+        );
+        assert_eq!(devnet.known_key(&id(ID)).unwrap(), None);
+        // A broken wallet in another session doesn't hide alice's key.
+        let broken = devnet.home.sessions_dir().join("aaron").join("wallet");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join(crate::wallet_storage::STORAGE_FILE), "{").unwrap();
+        assert!(
+            devnet
+                .known_key(&id("7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain"))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
     fn funds_by_key_only_the_account_the_key_names() {
         let dir = tempfile::tempdir().unwrap();
         let devnet = devnet_in(&dir.path().join("home"));
-        let key = crate::account::public_key_of(&"01".repeat(32)).unwrap();
+        let key = crate::account::initial_key_of(&"01".repeat(32)).unwrap();
         let err = devnet.fund(ID, 5, Some(&key)).unwrap_err();
         assert!(err.to_string().contains("names another account"), "{err}");
     }
@@ -2873,27 +2893,39 @@ mod tests {
     }
 
     #[test]
-    fn a_v0_3_home_moves_on_only_by_reset() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home::locate(Some(dir.path().into())).unwrap();
-        let v0_3 = Settings {
-            lez: "v0.3.1".into(),
-            ..Settings::default()
-        };
-        home.save_settings(&v0_3).unwrap();
-        for lez in [None, Some("v0.4.0-rc3".to_owned())] {
-            let opts = UpOptions {
-                lez,
-                ..UpOptions::default()
+    fn a_home_on_an_old_line_moves_on_only_by_reset() {
+        for (old, release) in [("v0.3.1", "v0.9.4"), ("v0.4.0-rc3", "0.10.0")] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = Home::locate(Some(dir.path().into())).unwrap();
+            let settings = Settings {
+                lez: old.into(),
+                ..Settings::default()
             };
-            let err = Devnet::open(home.clone(), None)
-                .unwrap()
-                .up(&opts)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("reset") && err.contains("v0.9.4"), "{err}");
+            home.save_settings(&settings).unwrap();
+            for lez in [None, Some(DEFAULT_LEZ.to_owned())] {
+                let opts = UpOptions {
+                    lez,
+                    ..UpOptions::default()
+                };
+                let err = Devnet::open(home.clone(), None)
+                    .unwrap()
+                    .up(&opts)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("reset") && err.contains(release), "{err}");
+            }
+            // The other commands that touch the chain or its wallets say the same.
+            let devnet = Devnet::open(home.clone(), None).unwrap();
+            for err in [
+                devnet.accounts_new("users", 1, 5).map(drop).unwrap_err(),
+                devnet.check_chain_for_project().map(drop).unwrap_err(),
+            ] {
+                let err = err.to_string();
+                assert!(err.contains("reset") && err.contains(release), "{err}");
+            }
+            assert!(!home.groups_dir().exists(), "no group made");
+            assert_eq!(home.load_settings().unwrap(), settings, "nothing changed");
         }
-        assert_eq!(home.load_settings().unwrap(), v0_3, "nothing changed");
     }
 
     #[test]
