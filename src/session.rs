@@ -31,6 +31,13 @@ const LEZ_CORE_VERSION: &str = "0.8.0";
 /// `create_new`'s and `open`'s last argument: the wallet talks to the sequencer its config
 /// names, and `lez_core` starts none of its own.
 const FORCE_RPC: Arg = Arg::Bool(true);
+
+/// `create_new`'s and `open`'s arguments for the wallet at `config` and `storage`: an empty
+/// password, and the sequencer its config names.
+fn wallet_args<'a>(config: &'a str, storage: &'a str) -> [Arg<'a>; 4] {
+    [Arg::Str(config), Arg::Str(storage), Arg::Str(""), FORCE_RPC]
+}
+
 /// How long `stop` waits for a daemon to exit.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -604,12 +611,7 @@ impl Logosctl {
     /// passed on, not even on failure.
     pub fn create_wallet(&self, config: &Path, storage: &Path) -> Result<()> {
         let (config, storage) = (path_text(config), path_text(storage));
-        let args = [
-            Arg::Str(&config),
-            Arg::Str(&storage),
-            Arg::Str(""),
-            FORCE_RPC,
-        ];
+        let args = wallet_args(&config, &storage);
         self.call_args(LEZ_CORE, "create_new", &args)
             .map(drop)
             .map_err(|_| {
@@ -642,12 +644,7 @@ impl Logosctl {
     /// `lez_core` and opens it again.
     pub fn ensure_wallet(&self, config: &Path, storage: &Path) -> Result<()> {
         let (config, storage) = (path_text(config), path_text(storage));
-        let args = [
-            Arg::Str(&config),
-            Arg::Str(&storage),
-            Arg::Str(""),
-            FORCE_RPC,
-        ];
+        let args = wallet_args(&config, &storage);
         let open = || -> Result<()> {
             let code = self.call_args(LEZ_CORE, "open", &args)?;
             if code != 0 {
@@ -808,6 +805,18 @@ esac"#,
         ensure(&lez_core_opening(dir.path(), "0", "0")).unwrap();
         // The password is empty, and `force_rpc` goes bare: `str:true` would be a string.
         assert_eq!(calls(dir.path()), OPEN);
+    }
+
+    #[test]
+    fn creates_the_wallet_on_the_sequencer_its_config_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctl = fake_logosctl(dir.path(), r#"echo '{"result":"phrase","status":"ok"}'"#);
+        ctl.create_wallet(Path::new("/w/c.json"), Path::new("/w/s.json"))
+            .unwrap();
+        assert_eq!(
+            calls(dir.path()),
+            "--json call lez_core create_new str:/w/c.json str:/w/s.json str: true\n"
+        );
     }
 
     #[test]
