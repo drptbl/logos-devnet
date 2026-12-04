@@ -946,12 +946,15 @@ impl Devnet {
             .home
             .wallet_dir()
             .join(crate::wallet_storage::STORAGE_FILE);
-        let sessions = session::list(&self.home.sessions_dir())?;
-        let wallets =
-            std::iter::once(dev_wallet).chain(sessions.iter().map(Session::wallet_storage));
-        for storage in wallets {
-            if let Some(key) = crate::wallet_storage::initial_key(&storage, id)? {
-                return Ok(Some(key));
+        if let Some(key) = crate::wallet_storage::initial_key(&dev_wallet, id)? {
+            return Ok(Some(key));
+        }
+        // A session's broken wallet costs only its own account's key, not every payment's.
+        for session in session::list(&self.home.sessions_dir())? {
+            match crate::wallet_storage::initial_key(&session.wallet_storage(), id) {
+                Ok(Some(key)) => return Ok(Some(key)),
+                Ok(None) => {}
+                Err(e) => eprintln!("session {}: its wallet: {e:#}", session.name),
             }
         }
         Ok(None)
@@ -2663,6 +2666,16 @@ mod tests {
             Some("00f00d1e62fa5278307fbde46d84a022f571caff20c157b2831884cc3cc2ae4c29")
         );
         assert_eq!(devnet.known_key(&id(ID)).unwrap(), None);
+        // A broken wallet in another session doesn't hide alice's key.
+        let broken = devnet.home.sessions_dir().join("aaron").join("wallet");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join(crate::wallet_storage::STORAGE_FILE), "{").unwrap();
+        assert!(
+            devnet
+                .known_key(&id("7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain"))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
