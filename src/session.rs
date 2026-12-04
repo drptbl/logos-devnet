@@ -638,26 +638,43 @@ impl Logosctl {
         self.load(modules)
     }
 
-    /// Opens the session's wallet in `lez_core`, from its config as it is now, so on the
-    /// devnet's current sequencer. `lez_core` 0.8.0 can't say which sequencer an open wallet
-    /// uses, and may refuse to open one while another is open, so a refused `open` reloads
-    /// `lez_core` and opens it again.
+    /// Makes sure `lez_core` has the session's wallet open on the sequencer its `config` names.
+    /// One open there already is left as it is, with whatever an app hasn't saved yet. `open`
+    /// fails while a wallet is open, so one open on another sequencer (an old port) is closed
+    /// by reloading `lez_core` first.
     pub fn ensure_wallet(&self, config: &Path, storage: &Path) -> Result<()> {
-        let (config, storage) = (path_text(config), path_text(storage));
-        let args = wallet_args(&config, &storage);
-        let open = || -> Result<()> {
-            let code = self.call_args(LEZ_CORE, "open", &args)?;
-            if code != 0 {
-                bail!("lez_core could not open the session's wallet (code {code})");
+        let sequencer = config_sequencer(config)?;
+        let current = self.call(LEZ_CORE, "get_sequencer_addr", &[])?;
+        let current = current.as_str().unwrap_or_default();
+        if !current.is_empty() {
+            if same_url(current, &sequencer) {
+                return Ok(());
             }
-            Ok(())
-        };
-        if open().is_ok() {
-            return Ok(());
+            self.run(&["module", "reload", LEZ_CORE])?;
         }
-        self.run(&["module", "reload", LEZ_CORE])?;
-        open()
+        let (config, storage) = (path_text(config), path_text(storage));
+        let code = self.call_args(LEZ_CORE, "open", &wallet_args(&config, &storage))?;
+        if code != 0 {
+            bail!("lez_core could not open the session's wallet (code {code})");
+        }
+        Ok(())
     }
+}
+
+/// The sequencer a wallet's `wallet_config.json` names.
+fn config_sequencer(config: &Path) -> Result<String> {
+    let text =
+        std::fs::read_to_string(config).with_context(|| format!("reading {}", config.display()))?;
+    let value: Value = serde_json::from_str(&text)?;
+    value["sequencer"]["sequencer_addr"]
+        .as_str()
+        .map(str::to_owned)
+        .with_context(|| format!("{} names no sequencer", config.display()))
+}
+
+/// URLs equal but for a trailing `/`: lez_core reports `http://127.0.0.1:3040/`.
+fn same_url(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
 /// `e`, saying to install logosctl when it wasn't found.
@@ -777,34 +794,79 @@ pub(crate) mod tests {
         std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default()
     }
 
-    /// A logosctl whose lez_core answers `open` with `first`, then, after a reload, `then`.
-    fn lez_core_opening(dir: &Path, first: &str, then: &str) -> Logosctl {
-        let reloaded = dir.join("reloaded");
+    /// A logosctl whose lez_core has a wallet open on `open_on` ("" for none), and answers
+    /// `open` with `code`.
+    fn lez_core_with_wallet(dir: &Path, open_on: &str, code: &str) -> Logosctl {
         fake_logosctl(
             dir,
             &format!(
                 r#"case "$2 $4" in
-  "call open") if [ -e '{r}' ]; then echo '{{"result":{then},"status":"ok"}}'; else echo '{{"result":{first},"status":"ok"}}'; fi ;;
-  "module lez_core") touch '{r}'; echo '{{"status":"ok"}}' ;;
+  "call get_sequencer_addr") echo '{{"result":"{open_on}","status":"ok"}}' ;;
+  "call open") echo '{{"result":{code},"status":"ok"}}' ;;
   *) echo '{{"status":"ok"}}' ;;
-esac"#,
-                r = reloaded.display()
+esac"#
             ),
         )
     }
 
-    fn ensure(ctl: &Logosctl) -> Result<()> {
-        ctl.ensure_wallet(Path::new("/w/c.json"), Path::new("/w/s.json"))
+    /// `ensure_wallet` with a wallet config in `dir` that names the devnet on port 3040, and
+    /// the calls it made.
+    fn ensure(dir: &Path, open_on: &str, code: &str) -> (Result<()>, String) {
+        let config = dir.join("c.json");
+        std::fs::write(
+            &config,
+            r#"{"sequencer":{"sequencer_addr":"http://127.0.0.1:3040"}}"#,
+        )
+        .unwrap();
+        let ctl = lez_core_with_wallet(dir, open_on, code);
+        let done = ctl.ensure_wallet(&config, Path::new("/w/s.json"));
+        (done, calls(dir))
     }
 
-    const OPEN: &str = "--json call lez_core open str:/w/c.json str:/w/s.json str: true\n";
+    const ASK: &str = "--json call lez_core get_sequencer_addr\n";
+
+    fn open(dir: &Path) -> String {
+        format!(
+            "--json call lez_core open str:{} str:/w/s.json str: true\n",
+            dir.join("c.json").display()
+        )
+    }
 
     #[test]
     fn opens_the_wallet_on_the_sequencer_its_config_names() {
         let dir = tempfile::tempdir().unwrap();
-        ensure(&lez_core_opening(dir.path(), "0", "0")).unwrap();
+        let (done, calls) = ensure(dir.path(), "", "0");
+        done.unwrap();
         // The password is empty, and `force_rpc` goes bare: `str:true` would be a string.
-        assert_eq!(calls(dir.path()), OPEN);
+        assert_eq!(calls, format!("{ASK}{}", open(dir.path())));
+    }
+
+    #[test]
+    fn leaves_a_wallet_open_on_its_sequencer_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        // Opening it again would drop what an app hasn't saved yet.
+        let (done, calls) = ensure(dir.path(), "http://127.0.0.1:3040/", "-1");
+        done.unwrap();
+        assert_eq!(calls, ASK);
+    }
+
+    #[test]
+    fn reopens_a_wallet_open_on_an_old_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let (done, calls) = ensure(dir.path(), "http://127.0.0.1:3041/", "0");
+        done.unwrap();
+        assert_eq!(
+            calls,
+            format!("{ASK}--json module reload lez_core\n{}", open(dir.path()))
+        );
+    }
+
+    #[test]
+    fn fails_when_lez_core_wont_open_the_wallet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (done, _) = ensure(dir.path(), "", "-1");
+        let err = done.unwrap_err();
+        assert!(err.to_string().contains("could not open"), "{err:#}");
     }
 
     #[test]
@@ -817,23 +879,6 @@ esac"#,
             calls(dir.path()),
             "--json call lez_core create_new str:/w/c.json str:/w/s.json str: true\n"
         );
-    }
-
-    #[test]
-    fn reloads_lez_core_when_it_refuses_to_open_the_wallet() {
-        let dir = tempfile::tempdir().unwrap();
-        ensure(&lez_core_opening(dir.path(), "-1", "0")).unwrap();
-        assert_eq!(
-            calls(dir.path()),
-            format!("{OPEN}--json module reload lez_core\n{OPEN}")
-        );
-    }
-
-    #[test]
-    fn fails_when_the_wallet_wont_open_after_a_reload() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = ensure(&lez_core_opening(dir.path(), "-1", "-1")).unwrap_err();
-        assert!(err.to_string().contains("could not open"), "{err:#}");
     }
 
     /// A logosctl whose daemon runs until `daemon stop`, and starts again on `daemon start`,
@@ -963,8 +1008,14 @@ esac"#,
 esac"#,
         );
         let modules = ["lez_core".to_owned(), "chat_module".to_owned()];
+        let config = dir.path().join("c.json");
+        std::fs::write(
+            &config,
+            r#"{"sequencer":{"sequencer_addr":"http://127.0.0.1:3040"}}"#,
+        )
+        .unwrap();
         let err = ctl
-            .resume(&modules, Path::new("/w/c.json"), Path::new("/w/s.json"))
+            .resume(&modules, &config, Path::new("/w/s.json"))
             .unwrap_err();
         assert!(format!("{err:#}").contains("chat_module"), "{err:#}");
         let calls = calls(dir.path());
@@ -1089,7 +1140,7 @@ esac"#,
         let storage = dir.path().join("s.json");
         std::fs::write(&storage, SYNCED_STORAGE).unwrap();
         // No session directory: its daemon doesn't run, so nothing is asked of logosctl.
-        let ctl = lez_core_opening(dir.path(), "0", "0");
+        let ctl = lez_core_with_wallet(dir.path(), "", "0");
         ctl.forget_chain(&storage).unwrap();
         assert_eq!(calls(dir.path()), "");
         let stored: Value =
