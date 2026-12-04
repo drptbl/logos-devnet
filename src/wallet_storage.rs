@@ -159,11 +159,11 @@ pub fn forget_chain_in(storage: &Path) -> Result<()> {
     }
 }
 
-/// The public key, in hex, of the public account `id` in the wallet whose storage is at
-/// `storage`: as written for an account the wallet made, or derived from an imported one's
-/// private key. Only a key that names `id` counts. `None` when the wallet holds no such account.
-pub fn public_key(storage: &Path, id: &crate::account::PublicId) -> Result<Option<String>> {
-    use crate::account::{PublicId, public_key_of};
+/// The initial key, in hex, of the public account `id` in the wallet whose storage is at
+/// `storage`, derived from the secret LEZ v0.4.1's wallet keeps for each public account, made or
+/// imported. Only a key that names `id` counts. `None` when the wallet holds no such account.
+pub fn initial_key(storage: &Path, id: &crate::account::PublicId) -> Result<Option<String>> {
+    use crate::account::{PublicId, initial_key_of};
     let text = match std::fs::read_to_string(storage) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -176,17 +176,15 @@ pub fn public_key(storage: &Path, id: &crate::account::PublicId) -> Result<Optio
         .into_iter()
         .flatten();
     for account in accounts {
-        let key = if account["Public"]["account_id"] == id.as_str() {
-            account["Public"]["data"]["pk"].as_str().map(str::to_owned)
+        let secret = if account["Public"]["account_id"] == id.as_str() {
+            &account["Public"]["data"]["secret"]
         } else if account["ImportedPublic"]["account_id"] == id.as_str() {
-            account["ImportedPublic"]["pub_sign_key"]
-                .as_str()
-                .map(public_key_of)
-                .transpose()?
+            &account["ImportedPublic"]["secret"]
         } else {
             continue;
         };
-        return Ok(key.filter(|key| PublicId::of_key(key).is_ok_and(|of| &of == id)));
+        let key = secret.as_str().map(initial_key_of).transpose()?;
+        return Ok(key.filter(|key| PublicId::of_initial_key(key).is_ok_and(|of| &of == id)));
     }
     Ok(None)
 }
@@ -225,7 +223,7 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::Value;
 
-    /// A wallet's `storage.json` after a chain ran, in the layout LEZ v0.4.0-rc3's wallet
+    /// A wallet's `storage.json` after a chain ran, in the layout LEZ v0.4.1's wallet
     /// writes: synced to block 42 from block 40, a private account and a shared one holding
     /// notes, and an account imported from genesis data whose nonce only fits a u128.
     pub(crate) const SYNCED_STORAGE: &str = r#"{
@@ -293,34 +291,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn reads_an_accounts_public_key_from_the_wallet() {
+    fn reads_an_accounts_initial_key_from_the_wallet() {
         let dir = tempfile::tempdir().unwrap();
         let storage = dir.path().join(STORAGE_FILE);
-        // As LEZ's wallet writes them: a generated account keeps its key as `pk`, an imported
-        // one its private key as `pub_sign_key`.
-        let made = "4afc5da3b6acabc4892dddb1e49226599326ae3a6a700828e395b5bc9a4b30ba";
-        let text = format!(
-            r#"{{"key_chain":{{"accounts":[
-              {{"Public":{{"account_id":"23cbN9uZbLU1zhcuiZ1qu1eneL8ed8HeHzDEF1br6rEd","chain_index":[0],"data":{{"sk":"x","pk":"{made}"}}}}}},
-              {{"ImportedPublic":{{"account_id":"B1UN3hPgxacgHKBRoThcAmsPajGcUf6YXUhgB36x4DAd","pub_sign_key":"{}"}}}}
-            ]}},"last_synced_block":1}}"#,
-            "01".repeat(32)
-        );
+        // As LEZ v0.4.1's wallet writes them: a generated account keeps its secret under
+        // `data`, an imported one next to its id. LEZ's two test secrets.
+        let text = r#"{"key_chain":{"accounts":[
+          {"Public":{"account_id":"7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain","chain_index":[],"data":{"secret":"10a26a9aec7d34b82364eeae45c5294dbb0a764b000b94eeb9b58511dc487c4d","cci":null}}},
+          {"ImportedPublic":{"account_id":"6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh","secret":"717940b1cc55e5d6b2066dbf1d9a3f26f212f4db08d02388177fcfedd8a9be1b"}},
+          {"ImportedPublic":{"account_id":"HpavNGFYxjyhLsy171aXsvv146yUeXmRWiho22uvT43d","secret":"717940b1cc55e5d6b2066dbf1d9a3f26f212f4db08d02388177fcfedd8a9be1b"}}
+        ]},"last_synced_block":1}"#;
         std::fs::write(&storage, text).unwrap();
-        let key = |id: &str| public_key(&storage, &crate::account::PublicId::parse(id).unwrap());
+        let key = |id: &str| initial_key(&storage, &crate::account::PublicId::parse(id).unwrap());
         assert_eq!(
-            key("23cbN9uZbLU1zhcuiZ1qu1eneL8ed8HeHzDEF1br6rEd")
+            key("7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain")
                 .unwrap()
                 .as_deref(),
-            Some(made)
+            Some("00f00d1e62fa5278307fbde46d84a022f571caff20c157b2831884cc3cc2ae4c29")
         );
-        let imported = key("B1UN3hPgxacgHKBRoThcAmsPajGcUf6YXUhgB36x4DAd").unwrap();
         assert_eq!(
-            imported,
-            Some(crate::account::public_key_of(&"01".repeat(32)).unwrap())
+            key("6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh")
+                .unwrap()
+                .as_deref(),
+            Some("000223ea30d102c2f066dca058325ee30af21c23cf4dd9a16c3e4ab190ba0b49cb")
         );
+        // A secret that names another account doesn't count.
         assert_eq!(
             key("HpavNGFYxjyhLsy171aXsvv146yUeXmRWiho22uvT43d").unwrap(),
+            None
+        );
+        assert_eq!(
+            key("B1UN3hPgxacgHKBRoThcAmsPajGcUf6YXUhgB36x4DAd").unwrap(),
             None
         );
     }

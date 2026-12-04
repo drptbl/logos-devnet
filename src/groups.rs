@@ -65,17 +65,17 @@ pub struct GroupAccount {
     pub id: PublicId,
     /// Hex, the form `lez_core` takes.
     pub hex: String,
-    /// Its public key, in hex: what genesis funds, and `send --to-pk` pays.
+    /// Its initial key, in hex: what genesis funds, and `send --to-initial-key` pays.
     pub key: String,
 }
 
 impl GroupAccount {
-    /// Its public key, once checked to name this account: genesis and payments by key would
+    /// Its initial key, once checked to name this account: genesis and payments by key would
     /// otherwise fund another.
     pub fn checked_key(&self) -> Result<&str> {
-        if PublicId::of_key(&self.key)? != self.id {
+        if PublicId::of_initial_key(&self.key)? != self.id {
             anyhow::bail!(
-                "{} has a public key in accounts.json that names another account: delete its \
+                "{} has an initial key in accounts.json that names another account: delete its \
                  group, and `up` makes it again",
                 self.id.wallet_form()
             );
@@ -185,8 +185,8 @@ mod tests {
     #[test]
     fn trusts_a_recorded_key_only_when_it_names_its_account() {
         let secret = "01".repeat(32);
-        let key = crate::account::public_key_of(&secret).unwrap();
-        let id = PublicId::of_key(&key).unwrap();
+        let key = crate::account::initial_key_of(&secret).unwrap();
+        let id = PublicId::of_initial_key(&key).unwrap();
         let info = Group::extended(GroupInfo::default(), vec![(id, key.clone())]);
         assert_eq!(info.accounts[0].checked_key().unwrap(), key);
         let wrong = Group::extended(
